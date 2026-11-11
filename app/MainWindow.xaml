@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:MicPad"
         xmlns:vm="clr-namespace:MicPad.ViewModels"
-        Title="MicPad" Width="1140" Height="700" MinWidth="1000" MinHeight="520"
+        Title="MicPad" Icon="MicPad.ico" Width="1140" Height="700" MinWidth="1000" MinHeight="520"
         Background="{StaticResource Bg}" FontFamily="Segoe UI" FontSize="13"
         TextOptions.TextFormattingMode="Display" UseLayoutRounding="True"
         WindowStartupLocation="CenterScreen">

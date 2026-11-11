@@ -13,9 +13,15 @@
     <AssemblyName>MicPad</AssemblyName>
     <RootNamespace>MicPad</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>MicPad.ico</ApplicationIcon>
     <Version>1.0.0</Version>
     <SatelliteResourceLanguages>pt-BR</SatelliteResourceLanguages>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Gerado por tools\make-icon.py. Vai no .exe (Explorer, atalhos) e na janela (WPF). -->
+    <Resource Include="MicPad.ico" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />

@@ -1,5 +1,7 @@
 # MicPad
 
+<img src="docs/icon.png" width="96" alt="Ícone do MicPad">
+
 Soundboard para Windows 11 que toca sons **direto no seu microfone**, sem VB-Audio
 Virtual Cable e sem microfone virtual. Discord, Teams, OBS, jogos etc. continuam usando
 o seu microfone de verdade; o MicPad só soma os sons nele.
@@ -162,7 +164,8 @@ app/                 MicPad (C# / WPF / NAudio)
 tests/MicPad.Tests/  testes do app
 installer/           uninstall.ps1 (copiado para a pasta instalada)
 tools/               MicProbe (grava o mic em normal/comunicação/raw), test-real-mic.ps1,
-                     apo-status.ps1
+                     apo-status.ps1, make-icon.py (gera app\MicPad.ico e docs\icon.png)
+docs/                icon.png
 build.ps1            compila e testa tudo
 install-app.ps1      instala o app no usuário (Menu Iniciar + Aplicativos instalados)
 ```
