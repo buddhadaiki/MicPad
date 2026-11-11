@@ -1,0 +1,14 @@
+# Saídas de compilação (recriadas pelo build.ps1)
+build/
+dist/
+bin/
+obj/
+tools/out/
+*.exp
+*.lib
+
+# Windows SDK baixado do NuGet pelo apo\build.ps1 (~330 MB)
+.tools/
+
+# Estado do companheiro visual do brainstorming
+.superpowers/
