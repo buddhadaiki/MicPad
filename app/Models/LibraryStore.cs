@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 
 namespace MicPad.Models;
@@ -30,9 +31,22 @@ public sealed class LibraryData
     public double MonitorVolume { get; set; } = 0.8;
 }
 
+/// <summary>
+/// Thrown by <see cref="LibraryStore.Load"/> when library.json exists but cannot be read
+/// (held by an antivirus, OneDrive, another program). The app must not start with an
+/// empty library in that case, or the first save would overwrite the real one.
+/// </summary>
+public sealed class LibraryUnavailableException : IOException
+{
+    public LibraryUnavailableException(string message, Exception inner) : base(message, inner) { }
+}
+
 /// <summary>Loads and saves the library as JSON in %APPDATA%\MicPad.</summary>
 public static class LibraryStore
 {
+    private const int ReadAttempts = 6;
+    private const int ReadRetryDelayMs = 250;
+
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
 
     /// <summary>%APPDATA%\MicPad, or MICPAD_DATA_DIR when set (tests / portable use).</summary>
@@ -43,28 +57,29 @@ public static class LibraryStore
 
     private static string FilePath => Path.Combine(DataDir, "library.json");
 
+    /// <summary>
+    /// Reads the library. A file that cannot be parsed is set aside (renamed) and the last
+    /// good copy (library.json.bak) is used instead; only when that also fails does the
+    /// default library come back. A file that exists but cannot be read throws
+    /// <see cref="LibraryUnavailableException"/> and nothing is written.
+    /// </summary>
     public static LibraryData Load()
     {
-        try
+        string file = FilePath;
+        string backup = file + ".bak";
+
+        string? text = ReadWithRetry(file);
+        if (text != null)
         {
-            if (File.Exists(FilePath))
-            {
-                var data = JsonSerializer.Deserialize<LibraryData>(File.ReadAllText(FilePath), Options);
-                if (data != null) return data;
-            }
+            if (TryParse(text) is { } data) return data;
+            // Broken file: keep it under another name, so the next save cannot push it
+            // over the good backup, then fall back to that backup.
+            SetAside(file);
         }
-        catch
-        {
-            // A broken file falls back to defaults; the old copy is kept for recovery.
-            try
-            {
-                File.Copy(FilePath, FilePath + ".bak", overwrite: true);
-            }
-            catch
-            {
-                // ignore
-            }
-        }
+
+        string? backupText = ReadWithRetry(backup);
+        if (backupText != null && TryParse(backupText) is { } recovered) return recovered;
+
         return new LibraryData
         {
             Folders = { new FolderEntry { Name = "Memes" }, new FolderEntry { Name = "Músicas" }, new FolderEntry { Name = "Efeitos" } },
@@ -74,8 +89,100 @@ public static class LibraryStore
     public static void Save(LibraryData data)
     {
         Directory.CreateDirectory(DataDir);
-        string tmp = FilePath + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(data, Options));
-        File.Move(tmp, FilePath, overwrite: true);
+        string file = FilePath;
+        string tmp = file + ".tmp";
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(data, Options);
+        using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            stream.Write(json);
+            stream.Flush(flushToDisk: true);
+        }
+        // File.Replace keeps the previous version as .bak, so the backup is always the
+        // last file that was written completely.
+        if (File.Exists(file))
+            File.Replace(tmp, file, file + ".bak", ignoreMetadataErrors: true);
+        else
+            File.Move(tmp, file);
+    }
+
+    /// <summary>The file's text, or null when it does not exist. Transient read errors are retried.</summary>
+    private static string? ReadWithRetry(string path)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                return reader.ReadToEnd();
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt >= ReadAttempts)
+                    throw new LibraryUnavailableException(
+                        "Não consegui ler sua biblioteca de sons (o arquivo está em uso por outro programa). " +
+                        $"Feche o MicPad e tente de novo.\n\n{path}\n{ex.Message}", ex);
+                Thread.Sleep(ReadRetryDelayMs);
+            }
+        }
+    }
+
+    private static LibraryData? TryParse(string text)
+    {
+        try
+        {
+            var data = JsonSerializer.Deserialize<LibraryData>(text, Options);
+            return data == null ? null : Normalize(data);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Valid JSON can still carry nulls where the app expects lists or text.</summary>
+    private static LibraryData Normalize(LibraryData data)
+    {
+        data.Folders ??= new List<FolderEntry>();
+        data.Folders.RemoveAll(f => f == null);
+        foreach (var folder in data.Folders)
+        {
+            folder.Id ??= Guid.NewGuid().ToString("N");
+            folder.Name ??= "";
+            folder.Sounds ??= new List<SoundEntry>();
+            folder.Sounds.RemoveAll(s => s == null);
+            foreach (var sound in folder.Sounds)
+            {
+                sound.Id ??= Guid.NewGuid().ToString("N");
+                sound.Name ??= "";
+                sound.Path ??= "";
+            }
+        }
+        return data;
+    }
+
+    /// <summary>Renames a broken library file to library.json.corrompido-AAAAMMDD-HHMMSS (best effort).</summary>
+    private static void SetAside(string file)
+    {
+        string target = $"{file}.corrompido-{DateTime.Now:yyyyMMdd-HHmmss}";
+        try
+        {
+            File.Move(file, target, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                File.Copy(file, target, overwrite: true);
+            }
+            catch
+            {
+                // The next save still moves it to .bak, so it is not lost.
+            }
+        }
     }
 }

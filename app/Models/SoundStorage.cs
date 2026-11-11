@@ -1,4 +1,4 @@
-using Microsoft.VisualBasic.FileIO;
+using System.Runtime.InteropServices;
 
 namespace MicPad.Models;
 
@@ -8,6 +8,9 @@ namespace MicPad.Models;
 /// </summary>
 public static class SoundStorage
 {
+    private const string PartialSuffix = ".part";
+    private static readonly HashSet<string> CleanedDirs = new(StringComparer.OrdinalIgnoreCase);
+
     public static string Dir => System.IO.Path.Combine(LibraryStore.DataDir, "sons");
 
     public static bool IsInLibrary(string path)
@@ -16,11 +19,44 @@ public static class SoundStorage
         return System.IO.Path.GetFullPath(path).StartsWith(root, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Deletes copies left half-written (*.part) by an import that was interrupted.
+    /// Runs once per library folder; <see cref="Import"/> calls it before its first copy.
+    /// </summary>
+    public static void CleanupPartials()
+    {
+        string dir = System.IO.Path.GetFullPath(Dir);
+        lock (CleanedDirs)
+        {
+            if (!CleanedDirs.Add(dir)) return;
+            if (!Directory.Exists(dir)) return;
+            try
+            {
+                foreach (string part in Directory.EnumerateFiles(dir, "*" + PartialSuffix))
+                {
+                    try
+                    {
+                        File.Delete(part);
+                    }
+                    catch
+                    {
+                        // Still in use; it is tried again on the next start.
+                    }
+                }
+            }
+            catch
+            {
+                // Cleaning up is a convenience.
+            }
+        }
+    }
+
     /// <summary>Copies a file into the library and returns the copy's path (files already inside are kept as they are).</summary>
     public static string Import(string source)
     {
         string full = System.IO.Path.GetFullPath(source);
         if (IsInLibrary(full)) return full;
+        CleanupPartials();
         Directory.CreateDirectory(Dir);
 
         string name = System.IO.Path.GetFileNameWithoutExtension(full);
@@ -33,14 +69,37 @@ public static class SoundStorage
                 if (SameContent(full, target)) return target; // same sound imported before
                 continue;
             }
+            // Copy under a temporary name and rename at the end, so an interrupted copy
+            // never sits in the library under its final name.
+            string partial = target + PartialSuffix;
+            FileStream output;
             try
             {
-                File.Copy(full, target, overwrite: false);
+                output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            }
+            catch (IOException) when (File.Exists(partial))
+            {
+                continue; // another import is copying to this name right now
+            }
+            try
+            {
+                using (output)
+                using (var input = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    input.CopyTo(output);
+                }
+                File.Move(partial, target, overwrite: false);
                 return target;
             }
             catch (IOException) when (File.Exists(target))
             {
                 // Another import took this name in the meantime; try the next one.
+                TryDelete(partial);
+            }
+            catch
+            {
+                TryDelete(partial);
+                throw;
             }
         }
     }
@@ -51,11 +110,33 @@ public static class SoundStorage
         try
         {
             if (IsInLibrary(path) && File.Exists(path))
-                FileSystem.DeleteFile(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
+            {
+                // SHFileOperation with every UI flag off: this runs on the thread pool, where a
+                // shell dialog would have no owner window and could hide behind MicPad.
+                var op = new ShFileOpStruct
+                {
+                    wFunc = FoDelete,
+                    pFrom = System.IO.Path.GetFullPath(path) + "\0\0",
+                    fFlags = FofAllowUndo | FofNoConfirmation | FofNoErrorUi | FofSilent,
+                };
+                SHFileOperationW(ref op);
+            }
         }
         catch
         {
             // Leaving a stray copy behind is harmless.
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch
+        {
+            // Removed on the next start.
         }
     }
 
@@ -77,4 +158,27 @@ public static class SoundStorage
         }
         return true;
     }
+
+    // ---- Shell interop ----------------------------------------------------------
+    private const uint FoDelete = 3;
+    private const ushort FofSilent = 0x0004;
+    private const ushort FofNoConfirmation = 0x0010;
+    private const ushort FofAllowUndo = 0x0040;
+    private const ushort FofNoErrorUi = 0x0400;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ShFileOpStruct
+    {
+        public IntPtr hwnd;
+        public uint wFunc;
+        public string pFrom;
+        public string? pTo;
+        public ushort fFlags;
+        [MarshalAs(UnmanagedType.Bool)] public bool fAnyOperationsAborted;
+        public IntPtr hNameMappings;
+        public string? lpszProgressTitle;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHFileOperationW(ref ShFileOpStruct operation);
 }

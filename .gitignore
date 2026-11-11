@@ -1,6 +1,7 @@
 # Saídas de compilação (recriadas pelo build.ps1)
 build/
 dist/
+release/
 bin/
 obj/
 tools/out/

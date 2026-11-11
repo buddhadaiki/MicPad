@@ -8,7 +8,8 @@
 //   raw     sem efeitos (é o que o "Ouvir meu mic" do MicPad usa)      -> o MicPad NÃO pode aparecer
 //
 // Imprime, a cada 250 ms, rms, pico e a amplitude de 440 Hz e 880 Hz (Goertzel), e no fim uma
-// linha "RESUMO" que o tools\test-real-mic.ps1 lê. Um seno de amplitude 0,5 aparece como a440 = 0,50.
+// linha "RESUMO" que o tools\test-real-mic.ps1 lê (pares chave=valor; descontinuidades = pacotes que o
+// Windows marcou como perdidos). Um seno de amplitude 0,5 aparece como a440 = 0,50.
 // Usa COM direto (não NAudio): o IAudioClient2 interno do NAudio tem a vtable errada para
 // SetClientProperties.
 using System.IO.MemoryMappedFiles;
@@ -37,9 +38,23 @@ var props = new AudioClientProperties
 };
 Check(client.SetClientProperties(ref props), $"SetClientProperties({cat})");
 Check(client.GetMixFormat(out IntPtr fmt), "GetMixFormat");
-int ch = Marshal.ReadInt16(fmt, 2), rate = Marshal.ReadInt32(fmt, 4), bits = Marshal.ReadInt16(fmt, 14);
-if (bits != 32) throw new Exception($"formato de mixagem inesperado: {bits} bits (esperava float de 32 bits)");
-Check(client.Initialize(0, 0, 2_000_000, 0, fmt, IntPtr.Zero), "Initialize");
+int ch, rate, bits;
+try
+{
+    ushort tag = (ushort)Marshal.ReadInt16(fmt, 0);
+    ch = Marshal.ReadInt16(fmt, 2);
+    rate = Marshal.ReadInt32(fmt, 4);
+    bits = Marshal.ReadInt16(fmt, 14);
+    bool isFloat = tag == 3 || // WAVE_FORMAT_IEEE_FLOAT
+        (tag == 0xFFFE && Marshal.PtrToStructure<Guid>(fmt + 24) == new Guid("00000003-0000-0010-8000-00aa00389b71"));
+    if (!isFloat || bits != 32)
+        throw new Exception($"formato de mixagem inesperado: {bits} bits, tag 0x{tag:X4} (esperava float de 32 bits)");
+    Check(client.Initialize(0, 0, 2_000_000, 0, fmt, IntPtr.Zero), "Initialize");
+}
+finally
+{
+    Marshal.FreeCoTaskMem(fmt); // GetMixFormat aloca com CoTaskMemAlloc
+}
 Guid ciid = typeof(IAudioCaptureClient).GUID;
 Check(client.GetService(ref ciid, out object cco), "GetService");
 var cc = (IAudioCaptureClient)cco;
@@ -49,12 +64,14 @@ Console.WriteLine($"modo {cat}: {rate} Hz, {ch} canal(is); gravando {seconds} s 
 var x = new List<float>(rate * seconds); // canal 0
 var t0 = DateTime.Now;
 bool sectionChecked = false;
+int discontinuities = 0;
 while ((DateTime.Now - t0).TotalSeconds < seconds)
 {
     Thread.Sleep(10);
     while (cc.GetNextPacketSize(out uint n) >= 0 && n > 0)
     {
         cc.GetBuffer(out IntPtr p, out uint got, out uint flags, out _, out _);
+        if ((flags & 1) != 0) discontinuities++; // AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY: pacotes perdidos
         if ((flags & 2) != 0) // AUDCLNT_BUFFERFLAGS_SILENT
         {
             for (int i = 0; i < got; i++) x.Add(0);
@@ -104,7 +121,7 @@ for (int s = 0; s + win <= x.Count; s += win)
 }
 foreach (var v in x) sumSq += v * v;
 Console.WriteLine(FormattableString.Invariant(
-    $"RESUMO modo={cat} a440_max={maxA440:F4} segundos_com_tom={toneSeconds:F2} rms_total={Math.Sqrt(sumSq / Math.Max(1, x.Count)):F4}"));
+    $"RESUMO modo={cat} a440_max={maxA440:F4} segundos_com_tom={toneSeconds:F2} rms_total={Math.Sqrt(sumSq / Math.Max(1, x.Count)):F4} descontinuidades={discontinuities}"));
 
 if (outWav != null)
 {

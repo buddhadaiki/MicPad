@@ -1,13 +1,16 @@
-// MicPad APO: a capture "stream effect" (SFX) that adds the sounds published by the
-// MicPad app (shared-memory ring buffer, 48 kHz stereo float) to the microphone signal.
+// MicPad APO: a capture effect (registered as a mode effect, MFX) that adds the sounds
+// published by the MicPad app (shared-memory ring buffer, 48 kHz stereo float) to the
+// microphone signal.
 //
 // It runs inside audiodg.exe. Everything in APOProcess is real-time safe: no locks,
-// no allocations, no system calls besides GetTickCount64.
+// no allocations, no logging, no system calls besides GetTickCount64, and bounded loops
+// whatever the shared memory contains.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <objbase.h>
 #include <sddl.h>
 #include <audioenginebaseapo.h>
+#include <pmmintrin.h>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -16,6 +19,12 @@
 #include <new>
 
 #include "micpad_shared.h"
+
+// Every object whose vtable lives in this DLL (APOs and the media types suggested by
+// IsInputFormatSupported) keeps it loaded: see DllCanUnloadNow.
+static volatile LONG g_objects = 0;
+#define MICPAD_OBJECT_CREATED() InterlockedIncrement(&g_objects)
+#define MICPAD_OBJECT_DESTROYED() InterlockedDecrement(&g_objects)
 #include "simple_media_type.h"
 
 // {BB6DD259-C6E6-406E-8D61-222D6CE86900}
@@ -29,57 +38,111 @@ static const UINT32 kApoFlags = APO_FLAG_SAMPLESPERFRAME_MUST_MATCH |
                                 APO_FLAG_BITSPERSAMPLE_MUST_MATCH;
 
 // Section DACL: SYSTEM, LocalService, NetworkService and Administrators full control;
-// interactive and authenticated users may map it read/write (the MicPad app).
+// interactive users may map it read/write (the MicPad app).
 static const wchar_t* kSectionSddl =
-    L"D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;NS)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;AU)";
+    L"D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;NS)(A;;GA;;;BA)(A;;GRGW;;;IU)";
 
 static HMODULE g_module = nullptr;
-static volatile LONG g_objects = 0;
 static volatile LONG g_serverLocks = 0;
 
 // Diagnostics: debug output plus %ProgramData%\MicPad\apo\apo.log (the installer creates that
-// folder writable by LocalService). Never called from APOProcess. Capped per process and in size.
-static volatile LONG g_logLines = 0;
-static const LONG kMaxLogLines = 300;
+// folder writable by LocalService). Never called from APOProcess. At most kLogLinesPerWindow
+// lines every kLogWindowMs (audiodg lives for days, the log must not go mute for good), and
+// the file is rotated to apo.old.log when it reaches kMaxLogBytes.
+static const LONG kLogLinesPerWindow = 100;
+static const ULONGLONG kLogWindowMs = 10 * 60 * 1000;
 static const LONGLONG kMaxLogBytes = 1024 * 1024;
+static SRWLOCK g_logLock = SRWLOCK_INIT;
+static ULONGLONG g_logWindowStart = 0;  // all three guarded by g_logLock
+static LONG g_logLines = 0;
+static LONG g_logDropped = 0;
 
+static bool LogPath(wchar_t (&path)[MAX_PATH], const wchar_t* file) {
+    wchar_t dir[MAX_PATH];
+    DWORD n = ExpandEnvironmentStringsW(L"%ProgramData%\\MicPad\\apo\\", dir, MAX_PATH);
+    if (n == 0 || n > MAX_PATH || dir[0] == L'%') wcscpy_s(dir, L"C:\\ProgramData\\MicPad\\apo\\");
+    return swprintf_s(path, L"%s%s", dir, file) > 0;
+}
+
+// Opens the log for appending without following links: a symlink, junction or hard link
+// planted as apo.log would otherwise redirect writes made as LocalService.
+static HANDLE OpenLogFile(const wchar_t* path) {
+    HANDLE f = CreateFileW(path, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return f;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(f, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+        info.nNumberOfLinks > 1) {
+        CloseHandle(f);
+        return INVALID_HANDLE_VALUE;
+    }
+    return f;
+}
+
+// Called with g_logLock held.
 static void AppendToLogFile(const wchar_t* line) {
     wchar_t path[MAX_PATH];
-    DWORD n = ExpandEnvironmentStringsW(L"%ProgramData%\\MicPad\\apo\\apo.log", path, MAX_PATH);
-    if (n == 0 || n > MAX_PATH || path[0] == L'%') wcscpy_s(path, L"C:\\ProgramData\\MicPad\\apo\\apo.log");
-    HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (!LogPath(path, L"apo.log")) return;
+    HANDLE f = OpenLogFile(path);
     if (f == INVALID_HANDLE_VALUE) return;
     LARGE_INTEGER size{};
-    if (GetFileSizeEx(f, &size) && size.QuadPart < kMaxLogBytes) {
-        SYSTEMTIME t;
-        GetLocalTime(&t);
-        wchar_t full[700];
-        int len = swprintf_s(full, L"%04u-%02u-%02u %02u:%02u:%02u.%03u pid %lu  %s\r\n", t.wYear, t.wMonth,
-                             t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentProcessId(), line);
-        if (len > 0) {
-            char utf8[2100];
-            int bytes = WideCharToMultiByte(CP_UTF8, 0, full, len, utf8, sizeof(utf8), nullptr, nullptr);
-            DWORD written = 0;
-            if (bytes > 0) WriteFile(f, utf8, static_cast<DWORD>(bytes), &written, nullptr);
-        }
+    if (!GetFileSizeEx(f, &size)) {
+        CloseHandle(f);
+        return;
+    }
+    if (size.QuadPart >= kMaxLogBytes) {
+        CloseHandle(f);
+        wchar_t old[MAX_PATH];
+        if (!LogPath(old, L"apo.old.log") || !MoveFileExW(path, old, MOVEFILE_REPLACE_EXISTING)) return;
+        f = OpenLogFile(path);
+        if (f == INVALID_HANDLE_VALUE) return;
+    }
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    wchar_t full[700];
+    int len = swprintf_s(full, L"%04u-%02u-%02u %02u:%02u:%02u.%03u pid %lu  %s\r\n", t.wYear, t.wMonth,
+                         t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentProcessId(), line);
+    if (len > 0) {
+        char utf8[2100];
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, full, len, utf8, sizeof(utf8), nullptr, nullptr);
+        DWORD written = 0;
+        if (bytes > 0) WriteFile(f, utf8, static_cast<DWORD>(bytes), &written, nullptr);
     }
     CloseHandle(f);
 }
 
 static void Log(const wchar_t* fmt, ...) {
-    if (InterlockedIncrement(&g_logLines) > kMaxLogLines) return;
     wchar_t buf[512];
     va_list args;
     va_start(args, fmt);
     int n = _vsnwprintf_s(buf, _countof(buf), _TRUNCATE, fmt, args);
     va_end(args);
-    if (n > 0) {
+    if (n <= 0) return;
+
+    AcquireSRWLockExclusive(&g_logLock);
+    const ULONGLONG now = GetTickCount64();
+    if (g_logWindowStart == 0 || now - g_logWindowStart >= kLogWindowMs) {
+        if (g_logDropped > 0) {
+            wchar_t note[96];
+            swprintf_s(note, L"(%ld log lines suppressed in the last window)", g_logDropped);
+            AppendToLogFile(note);
+        }
+        g_logWindowStart = now;
+        g_logLines = 0;
+        g_logDropped = 0;
+    }
+    if (g_logLines < kLogLinesPerWindow) {
+        ++g_logLines;
         OutputDebugStringW(L"[MicPadApo] ");
         OutputDebugStringW(buf);
         OutputDebugStringW(L"\n");
         AppendToLogFile(buf);
+    } else {
+        ++g_logDropped;
     }
+    ReleaseSRWLockExclusive(&g_logLock);
 }
 
 // Per-process budgets for chatty messages: audiodg creates dozens of short-lived
@@ -89,6 +152,8 @@ static volatile LONG g_createLogs = 0;
 static volatile LONG g_discoveryLogs = 0;
 static volatile LONG g_qiLogs = 0;
 static bool Budget(volatile LONG* counter, LONG max) { return InterlockedIncrement(counter) <= max; }
+
+static volatile LONG g_claimSeq = 0;  // makes slot owner tokens unique within the process
 
 static void Describe(IAudioMediaType* type, wchar_t* out, size_t cch);
 
@@ -128,6 +193,56 @@ static bool SameFormat(const UNCOMPRESSEDAUDIOFORMAT& a, const UNCOMPRESSEDAUDIO
 
 static inline LONG64 AtomicLoad64(volatile LONG64* p) {
     return InterlockedCompareExchange64(p, 0, 0);
+}
+
+// ---- Real-time helpers (APOProcess) -----------------------------------------------
+static const double kFadeSeconds = 0.005;               // mix gain ramp when sounds start/stop
+static const double kTargetLead = MICPAD_RATE * 0.040;  // cursor trails the writer by ~40 ms
+static const double kMaxLead = MICPAD_RATE * 0.25;      // more than this: overflow, resync
+static const LONG64 kMaxWriteFrame = 1LL << 62;         // millions of years at 48 kHz: garbage
+static const LONG64 kHeartbeatSkewMs = 50;              // tolerated app heartbeat in the future
+static const float kLimiterKnee = 0.8f;
+
+// Turns on flush-to-zero and denormals-are-zero for the scope; restores MXCSR on exit.
+class DenormalGuard {
+public:
+    DenormalGuard() : m_saved(_mm_getcsr()) { _mm_setcsr(m_saved | _MM_FLUSH_ZERO_ON | _MM_DENORMALS_ZERO_ON); }
+    ~DenormalGuard() { _mm_setcsr(m_saved); }
+    DenormalGuard(const DenormalGuard&) = delete;
+    DenormalGuard& operator=(const DenormalGuard&) = delete;
+
+private:
+    unsigned int m_saved;
+};
+
+// 4-point, 3rd-order Hermite (Catmull-Rom) interpolation between x0 and x1, t in [0, 1).
+static inline float Hermite(float xm1, float x0, float x1, float x2, float t) {
+    const float c1 = 0.5f * (x1 - xm1);
+    const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
+    const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
+    return ((c3 * t + c2) * t + c1) * t + x0;
+}
+
+// Ring samples come from another process: NaN becomes silence and absurd values are
+// bounded before they reach the voice.
+static inline float CleanSample(float x) {
+    if (x >= -4.0f && x <= 4.0f) return x;
+    return x > 4.0f ? 4.0f : (x < -4.0f ? -4.0f : 0.0f);
+}
+
+// Soft limiter: bit-exact up to |x| = kLimiterKnee, then a rational curve with slope 1 at
+// the knee that approaches 1.0 and never exceeds it. NaN -> 0, +-Inf -> +-1.
+static inline float SoftLimit(float x) {
+    const float a = std::fabs(x);
+    if (a <= kLimiterKnee) return x;
+    if (a != a) return 0.0f;
+    float y = 1.0f;
+    if (a <= 1.0e30f) {  // beyond that (and for Inf) the curve is 1.0 to float precision
+        const float u = (a - kLimiterKnee) * (1.0f / (1.0f - kLimiterKnee));
+        y = kLimiterKnee + (1.0f - kLimiterKnee) * (u / (1.0f + u));
+        if (y > 1.0f) y = 1.0f;
+    }
+    return x < 0.0f ? -y : y;
 }
 
 // The audio engine creates APOs as COM aggregates (CreateInstance with an outer IUnknown),
@@ -190,7 +305,7 @@ public:
 
     // ---- IAudioProcessingObject -------------------------------------------------
     STDMETHODIMP Reset() override {
-        m_synced = false;
+        StopMixing();
         return S_OK;
     }
     STDMETHODIMP GetLatency(HNSTIME* pTime) override {
@@ -279,7 +394,7 @@ public:
         }
         m_channels = fi.dwSamplesPerFrame;
         m_rate = fi.fFramesPerSecond;
-        m_synced = false;
+        StopMixing();
         m_underruns = 0;
         OpenSharedMemory();
         ClaimSlot();
@@ -292,7 +407,7 @@ public:
     }
     STDMETHODIMP UnlockForProcess() override {
         if (!m_locked) return APOERR_NOT_INITIALIZED;
-        Log(L"UnlockForProcess(%p): %lld frames processed, %lld with sounds mixed, %ld resyncs", this,
+        Log(L"UnlockForProcess(%p): %lld frames processed, %lld with sounds mixed, %ld underruns", this,
             m_framesTotal, m_framesMixed, m_underruns);
         ReleaseSlot();
         m_locked = false;
@@ -302,6 +417,7 @@ public:
     // ---- IAudioProcessingObjectRT -----------------------------------------------
     STDMETHODIMP_(void) APOProcess(UINT32 nIn, APO_CONNECTION_PROPERTY** ppIn, UINT32 nOut,
                                    APO_CONNECTION_PROPERTY** ppOut) override {
+        const DenormalGuard denormals;  // FTZ/DAZ for this call, MXCSR restored on every return
         if (!m_locked || nIn < 1 || nOut < 1 || !ppIn || !ppOut) return;
         APO_CONNECTION_PROPERTY* in = ppIn[0];
         APO_CONNECTION_PROPERTY* out = ppOut[0];
@@ -311,33 +427,31 @@ public:
         const float* src = reinterpret_cast<const float*>(in->pBuffer);
         float* dst = reinterpret_cast<float*>(out->pBuffer);
         const bool inSilent = in->u32BufferFlags == BUFFER_SILENT;
-        const ULONGLONG now = GetTickCount64();
+        const LONG64 now = static_cast<LONG64>(GetTickCount64());
 
         MicPadHeader* h = m_shm;
-        float micGain = 1.0f;
         bool canMix = false;
         if (h && h->magic == static_cast<LONG>(MICPAD_MAGIC) && h->version == MICPAD_VERSION) {
-            const float g = h->micGain;
-            if (g >= 0.0f && g <= 8.0f) micGain = g;  // also rejects NaN
+            // Both positive, so the subtraction cannot overflow; a heartbeat in the future is
+            // garbage (same clock as ours) and must not keep the mixing on.
             const LONG64 hb = AtomicLoad64(&h->appHeartbeatMs);
-            canMix = hb != 0 && static_cast<LONG64>(now) - hb < MICPAD_APP_TIMEOUT_MS;
+            const LONG64 age = hb > 0 ? now - hb : MICPAD_APP_TIMEOUT_MS;
+            canMix = age >= -kHeartbeatSkewMs && age < MICPAD_APP_TIMEOUT_MS;
         }
 
+        // The voice always passes unchanged.
         if (inSilent) {
             std::memset(dst, 0, samples * sizeof(float));
-        } else if (micGain != 1.0f) {
-            for (size_t i = 0; i < samples; ++i) dst[i] = src[i] * micGain;
         } else if (dst != src) {
             std::memcpy(dst, src, samples * sizeof(float));
         }
 
         bool mixed = false;
-        if (canMix && frames > 0) {
-            MixRing(h, dst, frames, ch);
-            mixed = true;
-            m_framesMixed += frames;
-        } else {
-            m_synced = false;
+        if (h && frames > 0) {
+            mixed = MixRing(h, dst, frames, ch, canMix);
+            if (mixed) m_framesMixed += frames;
+        } else if (!h) {
+            StopMixing();
         }
         m_framesTotal += frames;
 
@@ -346,11 +460,15 @@ public:
 
         if (h && m_slot >= 0) {
             MicPadSlot& s = h->slots[m_slot];
-            s.heartbeatMs = static_cast<LONG64>(now);
-            s.framesProcessed += frames;
-            s.readFrame = m_posInt;
-            s.mixing = mixed ? 1 : 0;
-            s.underruns = m_underruns;
+            if (s.owner != m_slotToken) {
+                m_slot = -1;  // taken over after we stopped processing for too long
+            } else {
+                s.heartbeatMs = now;
+                s.framesProcessed += frames;
+                s.readFrame = m_posInt;
+                s.mixing = mixed ? 1 : 0;
+                s.underruns = m_underruns;
+            }
         }
     }
     STDMETHODIMP_(UINT32) CalcInputFrames(UINT32 u32OutputFrameCount) override {
@@ -459,84 +577,192 @@ private:
         h->channels = MICPAD_CHANNELS;
         h->ringFrames = MICPAD_RING_FRAMES;
         h->ringOffset = MICPAD_RING_OFFSET;
-        h->micGain = 1.0f;
+        h->reservedMicGain = 1.0f;
         MemoryBarrier();
         InterlockedExchange(&h->magic, static_cast<LONG>(MICPAD_MAGIC));
     }
 
+    static bool SlotAbandoned(LONG64 hb, LONG64 now) {
+        return hb <= 0 || hb > now || now - hb > MICPAD_SLOT_TIMEOUT_MS;
+    }
+
+    // Slot protocol: every transition out of "in use" (1) goes through a compare-exchange
+    // to "busy" (2), so a claim and a release never interleave on the same slot. The
+    // heartbeat and the owner token are written before the slot is published as in use.
     void ClaimSlot() {
         if (!m_shm || m_slot >= 0) return;
         const LONG64 now = static_cast<LONG64>(GetTickCount64());
+        LONG token = 0;
+        while (token == 0)
+            token = static_cast<LONG>((GetCurrentProcessId() << 16) ^
+                                      static_cast<DWORD>(InterlockedIncrement(&g_claimSeq)));
         for (int pass = 0; pass < 2 && m_slot < 0; ++pass) {
             for (int i = 0; i < MICPAD_MAX_SLOTS; ++i) {
                 MicPadSlot& s = m_shm->slots[i];
                 bool claimed = false;
                 if (pass == 0) {
-                    claimed = InterlockedCompareExchange(&s.state, 1, 0) == 0;
-                } else {
-                    const LONG64 hb = AtomicLoad64(&s.heartbeatMs);
-                    claimed = now - hb > MICPAD_SLOT_TIMEOUT_MS &&
-                              InterlockedCompareExchange64(&s.heartbeatMs, now, hb) == hb;
+                    claimed = InterlockedCompareExchange(&s.state, 2, 0) == 0;
+                } else if (s.state == 1 && SlotAbandoned(AtomicLoad64(&s.heartbeatMs), now) &&
+                           InterlockedCompareExchange(&s.state, 2, 1) == 1) {
+                    // Abandoned (its process died, or it stopped processing long ago).
+                    claimed = SlotAbandoned(AtomicLoad64(&s.heartbeatMs), now);
+                    if (!claimed) InterlockedExchange(&s.state, 1);  // came back to life meanwhile
                 }
                 if (claimed) {
                     s.sampleRate = static_cast<LONG>(m_rate);
                     s.channels = static_cast<LONG>(m_channels);
                     s.processId = static_cast<LONG>(GetCurrentProcessId());
                     s.framesProcessed = 0;
+                    s.readFrame = 0;
                     s.underruns = 0;
                     s.mixing = 0;
+                    InterlockedExchange(&s.owner, token);
                     InterlockedExchange64(&s.heartbeatMs, now);
                     InterlockedExchange(&s.state, 1);
                     m_slot = i;
+                    m_slotToken = token;
                     break;
                 }
             }
         }
     }
 
+    // Frees the slot only if it is still ours.
     void ReleaseSlot() {
         if (m_shm && m_slot >= 0) {
             MicPadSlot& s = m_shm->slots[m_slot];
-            s.mixing = 0;
-            InterlockedExchange64(&s.heartbeatMs, 0);
-            InterlockedExchange(&s.state, 0);
+            for (int tries = 0; tries < 1000; ++tries) {
+                const LONG state = InterlockedCompareExchange(&s.state, 2, 1);
+                if (state == 1) {
+                    if (s.owner == m_slotToken) {
+                        s.mixing = 0;
+                        InterlockedExchange(&s.owner, 0);
+                        InterlockedExchange64(&s.heartbeatMs, 0);
+                        InterlockedExchange(&s.state, 0);
+                    } else {
+                        InterlockedExchange(&s.state, 1);
+                    }
+                    break;
+                }
+                if (state != 2) break;  // free: nothing of ours to clear
+                YieldProcessor();       // another instance is claiming or releasing it right now
+            }
         }
         m_slot = -1;
+        m_slotToken = 0;
     }
 
-    // Adds the ring audio to `dst` (interleaved, `ch` channels at m_rate Hz).
-    // The read cursor trails the writer by ~40 ms; a tiny proportional rate correction
-    // absorbs clock drift between the app's timer and the microphone's clock.
-    void MixRing(MicPadHeader* h, float* dst, UINT32 frames, UINT32 ch) {
-        const LONG64 w = AtomicLoad64(&h->writeFrame);
-        const double baseStep = static_cast<double>(MICPAD_RATE) / m_rate;
-        const double target = MICPAD_RATE * 0.040;
-        const double block = frames * baseStep;
+    // Silences the ring at once and forgets the cursor (next mix resynchronises).
+    void StopMixing() {
+        m_synced = false;
+        m_priming = false;
+        m_gain = 0.0f;
+    }
 
-        double lead = static_cast<double>(w - m_posInt) - m_posFrac;
-        if (!m_synced || lead < block + 2.0 || lead > MICPAD_RATE * 0.25) {
-            const double start = static_cast<double>(w) - target - block;
+    // Adds the ring audio to `dst` (interleaved, `ch` channels at m_rate Hz) and returns
+    // whether anything was mixed into this block. `want` is false when the app is gone.
+    //
+    // The read cursor trails the writer by ~40 ms; a tiny proportional rate correction
+    // absorbs clock drift between the app's timer and the microphone's clock. When the
+    // writer falls behind, the cursor waits where it is ("priming") until ~40 ms are
+    // buffered again and then continues, so audio already played is never repeated. Only
+    // the first sync, an overflow and the end of a long stall (writer resumed more than
+    // ~80 ms ahead, cursor jumps forward) reposition the cursor. The ring fades in and out over
+    // kFadeSeconds (start, stop, underflow, before a resync).
+    //
+    // Whatever the shared memory holds, every read is masked into the ring and stays
+    // strictly before the writeFrame loaded at the start of the block.
+    bool MixRing(MicPadHeader* h, float* dst, UINT32 frames, UINT32 ch, bool want) {
+        const LONG64 w = AtomicLoad64(&h->writeFrame);
+        if (w < 0 || w > kMaxWriteFrame) {
+            StopMixing();
+            return false;
+        }
+        const double baseStep = static_cast<double>(MICPAD_RATE) / m_rate;
+        const double block = frames * baseStep;
+        // Ring frames one block may read past the cursor: the +0.5% rate correction plus
+        // the two frames of interpolation look-ahead, rounded up.
+        const double need = block * 1.01 + 4.0;
+        const double fadeFrames = kFadeSeconds * MICPAD_RATE;
+
+        double lead = 0.0;
+        if (m_synced) {
+            lead = static_cast<double>(w - m_posInt) - m_posFrac;  // m_posInt <= w here: no overflow
+            if (lead < 0.0 || lead > MICPAD_RING_FRAMES / 2) {
+                // The writer went backwards or lapped the cursor: the audio at the cursor is
+                // gone, there is nothing valid to fade out with.
+                StopMixing();
+            } else if (m_gain <= 0.0f && (!want || lead > kMaxLead)) {
+                StopMixing();  // inaudible: free to drop the cursor or reposition it
+            }
+        }
+        if (!m_synced) {
+            if (!want) return false;
+            const double start = static_cast<double>(w) - kTargetLead - block;
             m_posInt = static_cast<LONG64>(std::floor(start));
             m_posFrac = start - static_cast<double>(m_posInt);
-            if (m_synced) ++m_underruns;
             m_synced = true;
+            m_priming = false;
             lead = static_cast<double>(w - m_posInt) - m_posFrac;
         }
 
-        double err = (lead - block - target) / target;  // > 0: too far behind, read faster
+        const bool fadeOut = !want || lead > kMaxLead;
+        if (!fadeOut) {
+            if (lead < need + fadeFrames) {
+                // Underflow: fade out with what is left and wait here for the writer.
+                if (!m_priming) {
+                    m_priming = true;
+                    ++m_underruns;
+                }
+            } else if (m_priming && lead >= kTargetLead + block) {
+                m_priming = false;
+                if (m_gain <= 0.0f && lead > 2.0 * kTargetLead + block) {
+                    // Long stall: the writer resumed far ahead (it skips forward after a
+                    // hiccup). Holding the old cursor would keep that extra delay for tens of
+                    // seconds; the mix is inaudible, so jump forward to the usual lead. Always
+                    // forwards (lead > target here): nothing already played is read again.
+                    const double start = static_cast<double>(w) - kTargetLead - block;
+                    m_posInt = static_cast<LONG64>(std::floor(start));
+                    m_posFrac = start - static_cast<double>(m_posInt);
+                    lead = static_cast<double>(w - m_posInt) - m_posFrac;
+                }
+            }
+        }
+        const float goal = (fadeOut || m_priming) ? 0.0f : 1.0f;
+        if (goal == 0.0f && m_gain <= 0.0f) return false;  // waiting: the cursor stays put
+
+        double err = (lead - block - kTargetLead) / kTargetLead;  // > 0: too far behind, read faster
         if (err > 1.0) err = 1.0;
         if (err < -1.0) err = -1.0;
         const double step = baseStep * (1.0 + 0.005 * err);
+        const float fadeStep = static_cast<float>(1.0 / (kFadeSeconds * m_rate));
 
         const float* ring = MicPadRing(h);
         LONG64 pi = m_posInt;
         double pf = m_posFrac;
+        float gain = m_gain;
+        bool mixed = false;
         for (UINT32 i = 0; i < frames; ++i) {
+            if (gain < goal) {
+                gain += fadeStep;
+                if (gain > 1.0f) gain = 1.0f;
+            } else if (gain > goal) {
+                gain -= fadeStep;
+                if (gain < 0.0f) gain = 0.0f;
+            }
+            if (gain <= 0.0f) break;  // faded out: the cursor stays on the next unplayed frame
+            if (pi + 2 >= w) {        // never read writeFrame or beyond
+                gain = 0.0f;
+                break;
+            }
+            const size_t im1 = static_cast<size_t>((pi - 1) & MICPAD_RING_MASK) * 2;
             const size_t i0 = static_cast<size_t>(pi & MICPAD_RING_MASK) * 2;
             const size_t i1 = static_cast<size_t>((pi + 1) & MICPAD_RING_MASK) * 2;
+            const size_t i2 = static_cast<size_t>((pi + 2) & MICPAD_RING_MASK) * 2;
             const float t = static_cast<float>(pf);
-            const float l = ring[i0] + (ring[i1] - ring[i0]) * t;
-            const float r = ring[i0 + 1] + (ring[i1 + 1] - ring[i0 + 1]) * t;
+            const float l = gain * CleanSample(Hermite(ring[im1], ring[i0], ring[i1], ring[i2], t));
+            const float r =
+                gain * CleanSample(Hermite(ring[im1 + 1], ring[i0 + 1], ring[i1 + 1], ring[i2 + 1], t));
             float* f = dst + static_cast<size_t>(i) * ch;
             if (ch == 1) {
                 f[0] += 0.5f * (l + r);
@@ -548,6 +774,7 @@ private:
                     for (UINT32 c = 2; c < ch; ++c) f[c] += m;
                 }
             }
+            mixed = true;
             pf += step;
             const LONG64 adv = static_cast<LONG64>(pf);
             pi += adv;
@@ -555,14 +782,13 @@ private:
         }
         m_posInt = pi;
         m_posFrac = pf;
+        m_gain = gain;
 
-        const size_t samples = static_cast<size_t>(frames) * ch;
-        for (size_t i = 0; i < samples; ++i) {
-            const float x = dst[i];
-            if (x > 1.0f) dst[i] = 1.0f;
-            else if (x < -1.0f) dst[i] = -1.0f;
-            else if (x != x) dst[i] = 0.0f;
+        if (mixed) {
+            const size_t samples = static_cast<size_t>(frames) * ch;
+            for (size_t i = 0; i < samples; ++i) dst[i] = SoftLimit(dst[i]);
         }
+        return mixed;
     }
 
     class InnerUnknown final : public IUnknown {
@@ -589,8 +815,11 @@ private:
     HANDLE m_section = nullptr;
     MicPadHeader* m_shm = nullptr;
     int m_slot = -1;
+    LONG m_slotToken = 0;
 
-    bool m_synced = false;
+    bool m_synced = false;   // the cursor is positioned
+    bool m_priming = false;  // underflow: waiting for the writer, cursor held
+    float m_gain = 0.0f;     // ring mix gain, ramps between 0 and 1
     LONG64 m_posInt = 0;
     double m_posFrac = 0.0;
     LONG m_underruns = 0;

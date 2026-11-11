@@ -38,23 +38,36 @@ Com o MicPad fechado, o efeito deixa a voz passar sem alteração.
 ## Requisitos
 
 - Windows 11 (x64)
-- [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)
-- Permissão de administrador uma vez, para instalar o efeito no microfone
+- Permissão de administrador na instalação e para instalar o efeito no microfone
+
+O .NET já vem dentro do instalador; não precisa instalar nada antes.
 
 ## Instalação
 
-Ainda não há versão pronta para baixar. Compile a partir do código (veja [Compilar](#compilar))
-e instale:
+Rode o `MicPad-Setup-<versão>.exe` e aceite o pedido de administrador. Ele instala o MicPad em
+`C:\Program Files\MicPad`, com atalho no Menu Iniciar (e, se você marcar, na Área de Trabalho).
+O instalador não é assinado digitalmente, então o Windows SmartScreen pode avisar
+("O Windows protegeu o computador"): clique em **Mais informações** > **Executar assim mesmo**.
+O `SHA256SUMS.txt` ao lado do instalador serve para conferir o arquivo.
+
+Ainda não há versão pronta para baixar; gere o instalador a partir do código (veja
+[Compilar](#compilar)):
 
 ```powershell
 git clone https://github.com/buddhadaiki/MicPad.git
 cd MicPad
-.\build.ps1
+.\build.ps1 -Installer
 .\install-app.ps1
 ```
 
-O `install-app.ps1` instala o MicPad para o seu usuário, em `%LOCALAPPDATA%\Programs\MicPad`,
-com atalho no Menu Iniciar. Ele não precisa de administrador.
+O `install-app.ps1` roda o instalador mais novo de `release\` em modo silencioso e abre o
+MicPad no fim (`-Desktop` cria também o atalho na Área de Trabalho; `-NoLaunch` não abre o app).
+
+Para atualizar, rode o instalador da versão nova por cima. Se o efeito já estiver no microfone
+e a versão nova trouxer outro efeito, o instalador oferece **Atualizar o efeito no microfone**
+(o som do PC reinicia por alguns segundos; desmarque se estiver numa chamada). Uma instalação
+antiga feita pelo `install-app.ps1` anterior (em `%LOCALAPPDATA%\Programs\MicPad`) é removida
+sozinha, sem mexer no efeito nem nos seus sons.
 
 Depois, no MicPad:
 
@@ -89,7 +102,10 @@ Dicas:
 ## Desinstalar
 
 - **Configurações > Aplicativos > Aplicativos instalados > MicPad > Desinstalar** tira o
-  efeito do microfone e remove o app. Seus sons em `%APPDATA%\MicPad` continuam guardados.
+  efeito de todos os microfones, restaura a configuração original deles e remove o app, os
+  atalhos e os logs (`C:\ProgramData\MicPad`). Seus sons em `%APPDATA%\MicPad` continuam
+  guardados. Se não der para tirar o efeito, a desinstalação para e o MicPad continua
+  instalado, para você poder tentar de novo.
 - Para tirar só o efeito: menu **⋯** > **Remover efeito do microfone**. O MicPad restaura a
   configuração original do microfone.
 
@@ -101,8 +117,19 @@ Dicas:
   exclusivo pulam os efeitos do Windows. Discord, Teams, Zoom, OBS e a maioria dos jogos usam
   o modo normal.
 - **O microfone parou de funcionar**: remova o efeito pelo menu **⋯** e confira os logs:
-  - instalação: `C:\ProgramData\MicPad\install.log`
+  - instalação do efeito: `C:\ProgramData\MicPad\install.log`
   - efeito: `C:\ProgramData\MicPad\apo\apo.log`
+- **O instalador avisou que o efeito não foi atualizado**: o app novo foi instalado, mas o
+  efeito no microfone ficou o antigo. Abra o MicPad e clique em **Atualizar efeito**; o motivo
+  está em `C:\ProgramData\MicPad\install.log`.
+- **A desinstalação parou dizendo que não conseguiu tirar o efeito**: nada foi removido. Abra o
+  MicPad, use **⋯** > **Remover efeito do microfone** e desinstale de novo.
+- **Log do instalador**: o instalador e o desinstalador gravam `Setup Log <data>.txt` na pasta
+  `%TEMP%`. Para escolher o arquivo: `MicPad-Setup-<versão>.exe /LOG="C:\caminho\setup.txt"`.
+- **Instalação sem perguntas** (várias máquinas, scripts): `/SILENT` ou `/VERYSILENT`, mais
+  `/SUPPRESSMSGBOXES` para não mostrar nem os avisos. `/MERGETASKS="desktopicon"` cria o atalho
+  na Área de Trabalho; `/MERGETASKS="!updateeffect"` não atualiza o efeito. O desinstalador
+  (`C:\Program Files\MicPad\unins000.exe`) aceita `/SILENT`, `/VERYSILENT` e `/SUPPRESSMSGBOXES`.
 - **Outro soundboard que também usa efeito no microfone** (o Soundpad, por exemplo): os dois
   convivem, e a instalação não mexe nos efeitos dos outros programas.
 
@@ -112,14 +139,22 @@ Requisitos:
 
 - .NET 8 SDK
 - Visual Studio Build Tools com C++ (MSVC)
+- Para gerar o instalador: [Inno Setup 6](https://jrsoftware.org/isinfo.php)
+  (`winget install JRSoftware.InnoSetup`)
 
 ```powershell
-.\build.ps1
+.\build.ps1              # efeito + testes + app em dist\
+.\build.ps1 -Installer   # o mesmo e, no fim, o instalador em release\
 ```
 
-Compila o efeito (C++), roda os testes e publica o app em `dist\`. Se o Windows SDK instalado
-não tiver os headers necessários, o script baixa uma vez o SDK oficial do NuGet (~200 MB) para
-`.tools\winsdk`.
+Compila o efeito (C++), roda os testes e publica o app em `dist\` (versão de desenvolvimento,
+que usa o .NET 8 instalado). Se o Windows SDK instalado não tiver os headers necessários, o
+script baixa uma vez o SDK oficial do NuGet (~200 MB) para `.tools\winsdk`.
+
+Com `-Installer`, o `installer\build.ps1` publica o app self-contained (com o .NET embutido) em
+`build\setup\app` e gera `release\MicPad-Setup-<versão>.exe` e `release\SHA256SUMS.txt`. A
+versão vem de `<Version>` em `app\MicPad.csproj`; `-Version 1.2.3` usa outra. O instalador não é
+assinado digitalmente.
 
 ### Testes
 
@@ -152,8 +187,8 @@ apo/              efeito de áudio (C++) e seus testes
 app/              MicPad (C#, WPF, NAudio)
 tests/            testes do app
 tools/            MicProbe, teste no microfone real, diagnóstico, gerador do ícone
-installer/        desinstalador
+installer/        instalador (Inno Setup: MicPad.iss e o build.ps1 que gera o Setup)
 docs/             imagens do README
-build.ps1         compila e testa tudo
-install-app.ps1   instala o app para o usuário
+build.ps1         compila e testa tudo (-Installer gera também o instalador)
+install-app.ps1   instala no PC com o instalador gerado (atalho de desenvolvimento)
 ```

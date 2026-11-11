@@ -8,6 +8,15 @@
 #include <audiomediatype.h>
 #include <new>
 
+// The DLL defines these (before including this header) to count live objects for
+// DllCanUnloadNow; the test programs leave them as no-ops.
+#ifndef MICPAD_OBJECT_CREATED
+#define MICPAD_OBJECT_CREATED() ((void)0)
+#endif
+#ifndef MICPAD_OBJECT_DESTROYED
+#define MICPAD_OBJECT_DESTROYED() ((void)0)
+#endif
+
 static const GUID MICPAD_SUBTYPE_IEEE_FLOAT =
     {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static const GUID MICPAD_SUBTYPE_PCM =
@@ -66,6 +75,7 @@ public:
 
 private:
     SimpleMediaType(UINT32 channels, float rate, bool isFloat, UINT32 bits) {
+        MICPAD_OBJECT_CREATED();
         m_fmt.guidFormatType = isFloat ? MICPAD_SUBTYPE_IEEE_FLOAT : MICPAD_SUBTYPE_PCM;
         m_fmt.dwSamplesPerFrame = channels;
         m_fmt.dwBytesPerSampleContainer = bits / 8;
@@ -85,7 +95,7 @@ private:
         m_wfx.dwChannelMask = m_fmt.dwChannelMask;
         m_wfx.SubFormat = m_fmt.guidFormatType;
     }
-    ~SimpleMediaType() = default;
+    ~SimpleMediaType() { MICPAD_OBJECT_DESTROYED(); }
 
     volatile LONG m_ref = 1;
     UNCOMPRESSEDAUDIOFORMAT m_fmt{};

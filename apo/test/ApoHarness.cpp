@@ -8,7 +8,10 @@
 #include <objbase.h>
 #include <audioenginebaseapo.h>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <vector>
 
 #include "../micpad_shared.h"
@@ -53,8 +56,23 @@ struct FakeApp {
         }
         MemoryBarrier();
         InterlockedExchange64(&h->writeFrame, w + frames);
-        InterlockedExchange64(&h->appHeartbeatMs, static_cast<LONG64>(GetTickCount64()));
+        Touch();
     }
+    // Appends a constant (possibly non-finite) value.
+    void WriteRaw(float v, int frames) {
+        float* ring = MicPadRing(h);
+        LONG64 w = h->writeFrame;
+        for (int i = 0; i < frames; ++i) {
+            const size_t idx = static_cast<size_t>((w + i) & MICPAD_RING_MASK) * 2;
+            ring[idx] = v;
+            ring[idx + 1] = -v;
+        }
+        MemoryBarrier();
+        InterlockedExchange64(&h->writeFrame, w + frames);
+        Touch();
+    }
+    // Heartbeat only: the app is alive but its writer thread produced nothing.
+    void Touch() { InterlockedExchange64(&h->appHeartbeatMs, static_cast<LONG64>(GetTickCount64())); }
 };
 
 struct ToneStats {
@@ -75,6 +93,85 @@ static ToneStats Analyze(const std::vector<float>& x, double rate) {
     s.freq = crossings * rate / x.size();
     return s;
 }
+
+// One locked APO instance with its own buffers (10 ms blocks), like an audiodg stream.
+struct Rig {
+    IAudioProcessingObject* apo = nullptr;
+    IAudioProcessingObjectRT* rt = nullptr;
+    IAudioProcessingObjectConfiguration* cfg = nullptr;
+    SimpleMediaType* fmt = nullptr;
+    UINT32 ch = 0;
+    UINT32 frames = 0;
+    double rate = 0.0;
+    int slot = -1;
+    double voicePhase = 0.0;
+    std::vector<float> in, out;
+    APO_CONNECTION_PROPERTY inP{}, outP{};
+    APO_CONNECTION_PROPERTY* ppIn = &inP;
+    APO_CONNECTION_PROPERTY* ppOut = &outP;
+
+    bool Create(IClassFactory* factory, MicPadHeader* h, UINT32 channels, float r) {
+        ch = channels;
+        rate = r;
+        frames = static_cast<UINT32>(r / 100.0f + 0.5f);
+        if (FAILED(factory->CreateInstance(nullptr, __uuidof(IAudioProcessingObject), reinterpret_cast<void**>(&apo))))
+            return false;
+        apo->QueryInterface(__uuidof(IAudioProcessingObjectRT), reinterpret_cast<void**>(&rt));
+        apo->QueryInterface(__uuidof(IAudioProcessingObjectConfiguration), reinterpret_cast<void**>(&cfg));
+        APOInitBaseStruct init{sizeof(APOInitBaseStruct), CLSID_MicPadApo};
+        if (!rt || !cfg || apo->Initialize(sizeof(init), reinterpret_cast<BYTE*>(&init)) != S_OK) return false;
+        fmt = SimpleMediaType::Create(ch, r, true, 32);
+        in.assign(static_cast<size_t>(frames) * ch, 0.0f);
+        out.assign(static_cast<size_t>(frames) * ch, 0.0f);
+        bool before[MICPAD_MAX_SLOTS] = {};
+        for (int i = 0; i < MICPAD_MAX_SLOTS; ++i) before[i] = h->slots[i].state != 0;
+        if (Lock() != S_OK) return false;
+        for (int i = 0; i < MICPAD_MAX_SLOTS; ++i)
+            if (!before[i] && h->slots[i].state == 1) slot = i;
+        return true;
+    }
+    HRESULT Lock() {
+        APO_CONNECTION_DESCRIPTOR inD{APO_CONNECTION_BUFFER_TYPE_EXTERNAL, reinterpret_cast<UINT_PTR>(in.data()),
+                                      frames, fmt, APO_CONNECTION_DESCRIPTOR_SIGNATURE};
+        APO_CONNECTION_DESCRIPTOR outD{APO_CONNECTION_BUFFER_TYPE_EXTERNAL, reinterpret_cast<UINT_PTR>(out.data()),
+                                       frames, fmt, APO_CONNECTION_DESCRIPTOR_SIGNATURE};
+        APO_CONNECTION_DESCRIPTOR* pIn = &inD;
+        APO_CONNECTION_DESCRIPTOR* pOut = &outD;
+        inP = {reinterpret_cast<UINT_PTR>(in.data()), frames, BUFFER_VALID, APO_CONNECTION_PROPERTY_SIGNATURE};
+        outP = {reinterpret_cast<UINT_PTR>(out.data()), 0, BUFFER_INVALID, APO_CONNECTION_PROPERTY_SIGNATURE};
+        return cfg->LockForProcess(1, &pIn, 1, &pOut);
+    }
+    void Voice(float amp) {
+        for (UINT32 i = 0; i < frames; ++i) {
+            const float v = amp * static_cast<float>(std::sin(voicePhase));
+            voicePhase += 2.0 * kPi * 300.0 / rate;
+            for (UINT32 c = 0; c < ch; ++c) in[static_cast<size_t>(i) * ch + c] = v;
+        }
+    }
+    void Process() { rt->APOProcess(1, &ppIn, 1, &ppOut); }
+    LONG Underruns(MicPadHeader* h) const { return slot >= 0 ? h->slots[slot].underruns : -1; }
+    bool OutputSane() const {
+        for (float v : out)
+            if (!(v >= -1.0f && v <= 1.0f)) return false;  // also catches NaN / Inf
+        return true;
+    }
+    bool OutputEqualsInput() const {
+        for (size_t i = 0; i < out.size(); ++i)
+            if (out[i] != in[i]) return false;
+        return true;
+    }
+    void Destroy() {
+        if (cfg) cfg->UnlockForProcess();
+        if (rt) rt->Release();
+        if (cfg) cfg->Release();
+        if (apo) apo->Release();
+        if (fmt) fmt->Release();
+        rt = nullptr;
+        cfg = nullptr;
+        apo = nullptr;
+        fmt = nullptr;
+    }
+};
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 2) {
@@ -97,7 +194,7 @@ int wmain(int argc, wchar_t** argv) {
     printf("[exports]\n");
     CHECK(getClassObject && canUnload, "DllGetClassObject / DllCanUnloadNow exported");
     CHECK(GetProcAddress(dll, "DllRegisterServer") != nullptr, "DllRegisterServer exported");
-    if (!getClassObject) return 1;
+    if (!getClassObject || !canUnload) return 1;
 
     printf("[COM]\n");
     IClassFactory* factory = nullptr;
@@ -219,7 +316,8 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(hr == S_FALSE && supported && sug.guidFormatType == MICPAD_SUBTYPE_IEEE_FLOAT &&
               sug.dwSamplesPerFrame == micCh && sug.fFramesPerSecond == micRate,
           "int16 input -> float32 suggested");
-    if (supported) supported->Release();
+    // Kept alive until the end: an object created by the DLL must keep it loaded.
+    IAudioMediaType* dllSuggestion = supported;
     supported = nullptr;
     hr = apo->IsOutputFormatSupported(fFloat48, fFloat, &supported);
     CHECK(hr == S_FALSE && supported == fFloat48, "mismatched rate -> opposite format suggested");
@@ -236,6 +334,17 @@ int wmain(int argc, wchar_t** argv) {
                                       APO_CONNECTION_DESCRIPTOR_SIGNATURE};
     APO_CONNECTION_DESCRIPTOR* pIn = &inDesc;
     APO_CONNECTION_DESCRIPTOR* pOut = &outDesc;
+    {
+        APO_CONNECTION_DESCRIPTOR i16{APO_CONNECTION_BUFFER_TYPE_EXTERNAL, reinterpret_cast<UINT_PTR>(inBuf.data()),
+                                      blockFrames, fInt16, APO_CONNECTION_DESCRIPTOR_SIGNATURE};
+        APO_CONNECTION_DESCRIPTOR o48{APO_CONNECTION_BUFFER_TYPE_EXTERNAL, reinterpret_cast<UINT_PTR>(outBuf.data()),
+                                      blockFrames, fFloat48, APO_CONNECTION_DESCRIPTOR_SIGNATURE};
+        APO_CONNECTION_DESCRIPTOR* pI16 = &i16;
+        APO_CONNECTION_DESCRIPTOR* pO48 = &o48;
+        CHECK(cfg->LockForProcess(1, &pI16, 1, &pI16) == APOERR_FORMAT_NOT_SUPPORTED, "int16 stream refused");
+        CHECK(cfg->LockForProcess(1, &pIn, 1, &pO48) == APOERR_FORMAT_NOT_SUPPORTED,
+              "input format != output format refused");
+    }
     hr = cfg->LockForProcess(1, &pIn, 1, &pOut);
     CHECK(hr == S_OK, "LockForProcess (hr=0x%08lx)", hr);
     UINT32 chCount = 0;
@@ -247,13 +356,15 @@ int wmain(int argc, wchar_t** argv) {
     if (!section) return 1;
     auto* h = static_cast<MicPadHeader*>(MapViewOfFile(section, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, MICPAD_SHM_BYTES));
     CHECK(h && h->magic == static_cast<LONG>(MICPAD_MAGIC) && h->version == MICPAD_VERSION &&
-              h->ringFrames == MICPAD_RING_FRAMES && h->micGain == 1.0f,
+              h->ringFrames == MICPAD_RING_FRAMES && h->reservedMicGain == 1.0f,
           "header initialised");
+    if (!h) return 1;
     int usedSlot = -1;
     for (int i = 0; i < MICPAD_MAX_SLOTS; ++i)
         if (h->slots[i].state == 1) usedSlot = i;
     CHECK(usedSlot >= 0 && h->slots[usedSlot].sampleRate == 44100 && h->slots[usedSlot].channels == 1,
           "slot %d claimed with stream format", usedSlot);
+    if (usedSlot < 0) return 1;
 
     APO_CONNECTION_PROPERTY inProp{reinterpret_cast<UINT_PTR>(inBuf.data()), blockFrames, BUFFER_VALID,
                                    APO_CONNECTION_PROPERTY_SIGNATURE};
@@ -325,41 +436,90 @@ int wmain(int argc, wchar_t** argv) {
           "silent mic still carries the tone (peak %.3f, flags %d)", peak, outProp.u32BufferFlags);
     inProp.u32BufferFlags = BUFFER_VALID;
 
-    printf("[in-place processing + mic gain]\n");
+    printf("[in-place processing]\n");
     app.Write(480);
-    h->micGain = 0.0f;
     fillVoice(0.2f);
+    std::vector<float> voiceCopy(inBuf);
     outProp.pBuffer = inProp.pBuffer;
     rt->APOProcess(1, &ppIn, 1, &ppOut);
     peak = 0.0f;
-    for (UINT32 i = 0; i < blockFrames; ++i) peak = (std::max)(peak, std::fabs(inBuf[i]));
-    CHECK(peak > 0.3f && peak <= 0.51f, "in-place with voice muted keeps only the tone (peak %.3f)", peak);
-    h->micGain = 1.0f;
+    float tonePeak = 0.0f;
+    for (UINT32 i = 0; i < blockFrames; ++i) {
+        peak = (std::max)(peak, std::fabs(inBuf[i]));
+        tonePeak = (std::max)(tonePeak, std::fabs(inBuf[i] - voiceCopy[i]));
+    }
+    CHECK(peak > 0.5f && peak <= 0.71f && tonePeak > 0.45f && tonePeak <= 0.51f,
+          "in-place keeps the voice and adds the tone (peak %.3f, tone %.3f)", peak, tonePeak);
     outProp.pBuffer = reinterpret_cast<UINT_PTR>(outBuf.data());
 
     printf("[app stops]\n");
     InterlockedExchange64(&h->appHeartbeatMs, static_cast<LONG64>(GetTickCount64()) - 2000);
+    fillVoice(0.2f);
+    rt->APOProcess(1, &ppIn, 1, &ppOut);  // fades the sounds out (5 ms)
     fillVoice(0.2f);
     rt->APOProcess(1, &ppIn, 1, &ppOut);
     same = true;
     for (UINT32 i = 0; i < blockFrames; ++i) same &= outBuf[i] == inBuf[i];
     CHECK(same && h->slots[usedSlot].mixing == 0, "stale heartbeat -> voice only");
 
+    printf("[limiter]\n");
+    app.amp = 0.0f;
+    for (int i = 0; i < 20; ++i) {  // let the cursor reach the silent part of the ring
+        app.Write(480);
+        fillVoice(0.0f);
+        rt->APOProcess(1, &ppIn, 1, &ppOut);
+    }
+    app.Write(480);
+    for (UINT32 i = 0; i < blockFrames; ++i) inBuf[i] = -2.0f + 4.0f * static_cast<float>(i) / (blockFrames - 1);
+    inBuf[0] = std::numeric_limits<float>::quiet_NaN();
+    inBuf[1] = std::numeric_limits<float>::infinity();
+    inBuf[2] = -std::numeric_limits<float>::infinity();
+    rt->APOProcess(1, &ppIn, 1, &ppOut);
+    bool exactBelowKnee = true, boundedAbove = true, monotonic = true;
+    for (UINT32 i = 3; i < blockFrames; ++i) {
+        const float x = inBuf[i], y = outBuf[i];
+        if (std::fabs(x) <= 0.8f) exactBelowKnee &= y == x;
+        else boundedAbove &= std::fabs(y) > 0.8f && std::fabs(y) <= 1.0f && (y > 0) == (x > 0);
+        if (i > 3) monotonic &= outBuf[i] >= outBuf[i - 1];
+    }
+    CHECK(exactBelowKnee, "bit-exact below |x| = 0.8");
+    CHECK(boundedAbove && monotonic, "soft knee above 0.8, never beyond 1.0, monotonic");
+    CHECK(outBuf[0] == 0.0f && outBuf[1] == 1.0f && outBuf[2] == -1.0f, "NaN -> 0, +Inf -> 1, -Inf -> -1 (%g %g %g)",
+          outBuf[0], outBuf[1], outBuf[2]);
+
     printf("[clipping]\n");
     app.amp = 1.0f;
-    app.Write(480);
-    for (auto& v : inBuf) v = 0.9f;
-    rt->APOProcess(1, &ppIn, 1, &ppOut);
+    for (int i = 0; i < 10; ++i) {
+        app.Write(480);
+        for (auto& v : inBuf) v = 0.9f;
+        rt->APOProcess(1, &ppIn, 1, &ppOut);
+    }
     float maxv = -10.f, minv = 10.f;
     for (UINT32 i = 0; i < blockFrames; ++i) {
         maxv = (std::max)(maxv, outBuf[i]);
         minv = (std::min)(minv, outBuf[i]);
     }
-    CHECK(maxv <= 1.0f && minv >= -1.0f, "output clamped to [-1, 1] (%.3f..%.3f)", minv, maxv);
+    CHECK(maxv <= 1.0f && minv >= -1.0f && maxv > 0.95f, "output limited to [-1, 1] (%.3f..%.3f)", minv, maxv);
+    app.amp = 0.5f;
 
     printf("[teardown]\n");
     hr = cfg->UnlockForProcess();
     CHECK(hr == S_OK && h->slots[usedSlot].state == 0, "UnlockForProcess frees the slot");
+
+    printf("[Lock / Unlock / Lock on the same object]\n");
+    hr = cfg->LockForProcess(1, &pIn, 1, &pOut);
+    CHECK(hr == S_OK, "second LockForProcess (hr=0x%08lx)", hr);
+    residual.clear();
+    for (int block = 0; block < 60; ++block) {
+        app.Write(480);
+        fillVoice(0.0f);
+        rt->APOProcess(1, &ppIn, 1, &ppOut);
+        if (block >= 10) residual.insert(residual.end(), outBuf.begin(), outBuf.end());
+    }
+    st = Analyze(residual, micRate);
+    CHECK(std::fabs(st.rms - 0.5 / std::sqrt(2.0)) < 0.02 && std::fabs(st.freq - 1000.0) < 10.0,
+          "mixes again after relock (rms %.4f, %.1f Hz)", st.rms, st.freq);
+    CHECK(cfg->UnlockForProcess() == S_OK, "UnlockForProcess again");
 
     LPGUID effects = nullptr;
     UINT effectCount = 99;
@@ -370,10 +530,346 @@ int wmain(int argc, wchar_t** argv) {
     sfx->Release();
     sfx2->Release();
     apo->Release();
-    factory->Release();
-    fFloat->Release();
     fInt16->Release();
     fFloat48->Release();
+    fFloat->Release();
+
+    // ---- Underflow: the app is alive (fresh heartbeat) but its writer stops ----------
+    printf("[writer stalls with a fresh heartbeat]\n");
+    {
+        Rig r;
+        CHECK(r.Create(factory, h, 2, 48000.0f), "48 kHz stereo instance");
+        app.freq = 1000.0;
+        app.amp = 0.5f;
+        app.Write(4800);
+        for (int b = 0; b < 50; ++b) {
+            app.Write(480);
+            r.Voice(0.0f);
+            r.Process();
+        }
+        const LONG u0 = r.Underruns(h);
+        int audible = 0;
+        bool tailSilent = true;
+        for (int b = 0; b < 20; ++b) {
+            app.Touch();
+            r.Process();
+            bool any = false;
+            for (float v : r.out) any |= v != 0.0f;
+            if (any) ++audible;
+            if (b >= 8 && any) tailSilent = false;
+        }
+        CHECK(tailSilent, "nothing replayed after the ring drains (blocks 8..19 silent)");
+        CHECK(audible <= 6, "only the buffered audio plays (%d blocks)", audible);
+        CHECK(r.Underruns(h) - u0 == 1, "stall counted once (%ld)", r.Underruns(h) - u0);
+        std::vector<float> res;
+        float maxStep = 0.0f, prev = 0.0f;
+        LONG64 lastRead = h->slots[r.slot].readFrame, maxAdvance = 0;
+        for (int b = 0; b < 100; ++b) {
+            app.Write(480);
+            r.Process();
+            const LONG64 rf = h->slots[r.slot].readFrame;
+            maxAdvance = (std::max)(maxAdvance, rf - lastRead);
+            lastRead = rf;
+            for (UINT32 i = 0; i < r.frames; ++i) {
+                const float v = r.out[static_cast<size_t>(i) * 2];
+                maxStep = (std::max)(maxStep, std::fabs(v - prev));
+                prev = v;
+                if (b >= 20) res.push_back(v);
+            }
+        }
+        st = Analyze(res, 48000.0);
+        CHECK(std::fabs(st.rms - 0.5 / std::sqrt(2.0)) < 0.02 && std::fabs(st.freq - 1000.0) < 10.0,
+              "resumes when the writer comes back (rms %.4f, %.1f Hz)", st.rms, st.freq);
+        CHECK(maxStep < 0.1f, "resume fades in without a click (max step %.4f)", maxStep);
+        CHECK(maxAdvance <= 490, "short stall: the cursor continues where it stopped (max advance %lld / block)",
+              maxAdvance);
+        CHECK(r.Underruns(h) - u0 == 1, "no further underruns after resuming (%ld)", r.Underruns(h) - u0);
+        r.Destroy();
+    }
+
+    // ---- Long stall: the writer comes back ~110 ms ahead (silence, then new audio) -------
+    // The app skips forward after a long hiccup; the cursor must follow it instead of
+    // keeping ~125 ms of extra delay that the 0.5% rate correction takes ~30 s to absorb.
+    printf("[long stall, writer resumes ahead]\n");
+    {
+        Rig r;
+        CHECK(r.Create(factory, h, 2, 48000.0f), "48 kHz stereo instance");
+        app.freq = 1000.0;
+        app.amp = 0.5f;
+        app.Write(4800);
+        for (int b = 0; b < 50; ++b) {
+            app.Write(480);
+            r.Voice(0.0f);
+            r.Process();
+        }
+        bool sane = true, forward = true;
+        float maxStep = 0.0f, prev = r.out[static_cast<size_t>(r.frames - 1) * 2];
+        LONG64 lastRead = h->slots[r.slot].readFrame;
+        auto step = [&]() {
+            r.Process();
+            sane &= r.OutputSane();
+            const LONG64 rf = h->slots[r.slot].readFrame;
+            forward &= rf >= lastRead;
+            lastRead = rf;
+            for (UINT32 i = 0; i < r.frames; ++i) {
+                const float v = r.out[static_cast<size_t>(i) * 2];
+                maxStep = (std::max)(maxStep, std::fabs(v - prev));
+                prev = v;
+            }
+        };
+        for (int b = 0; b < 30; ++b) {  // ~300 ms stalled, heartbeat fresh
+            app.Touch();
+            step();
+        }
+        const LONG64 held = lastRead;
+        app.amp = 0.0f;
+        app.Write(4800);  // 100 ms of silence...
+        app.amp = 0.5f;
+        app.freq = 600.0;
+        app.phase = 0.0;  // the new sound starts from zero, like a real clip
+        app.Write(480);   // ...then new audio, in one go
+        int lagBlock = -1;
+        LONG64 lag = 0;
+        std::vector<float> res;
+        for (int b = 0; b < 60; ++b) {
+            if (b > 0) app.Write(480);
+            step();
+            lag = h->writeFrame - h->slots[r.slot].readFrame;
+            if (lagBlock < 0 && lag < 1920 + 500) lagBlock = b;
+            if (b >= 20)
+                for (UINT32 i = 0; i < r.frames; ++i) res.push_back(r.out[static_cast<size_t>(i) * 2]);
+        }
+        CHECK(lastRead > held && forward, "cursor only moves forward (no frame played twice)");
+        CHECK(lagBlock >= 0 && lagBlock <= 5, "lag back near the 40 ms target in %d blocks (now %lld frames)",
+              lagBlock, lag);
+        CHECK(std::llabs(lag - 1920) < 500, "lag stays near the target (%lld frames, target 1920)", lag);
+        CHECK(sane && maxStep < 0.1f, "output finite, no step (max step %.4f)", maxStep);
+        st = Analyze(res, 48000.0);
+        CHECK(std::fabs(st.rms - 0.5 / std::sqrt(2.0)) < 0.02 && std::fabs(st.freq - 600.0) < 10.0,
+              "new audio plays at full level (rms %.4f, %.1f Hz)", st.rms, st.freq);
+        app.freq = 1000.0;
+        r.Destroy();
+    }
+
+    // ---- The heartbeat expires while a sound plays: fade out, no click -----------------
+    printf("[heartbeat expires in the middle of a sound]\n");
+    {
+        Rig r;
+        CHECK(r.Create(factory, h, 1, 48000.0f), "48 kHz mono instance");
+        // Make sure this instance starts from silence (no stale heartbeat in between).
+        InterlockedExchange64(&h->appHeartbeatMs, static_cast<LONG64>(GetTickCount64()) - 2000);
+        r.Process();
+        app.Write(4800);
+        r.Process();
+        float startPeak = 0.0f, startStep = 0.0f, prev = 0.0f;
+        for (UINT32 i = 0; i < 24; ++i) startPeak = (std::max)(startPeak, std::fabs(r.out[i]));
+        for (float v : r.out) {
+            startStep = (std::max)(startStep, std::fabs(v - prev));
+            prev = v;
+        }
+        CHECK(startPeak < 0.06f && startStep < 0.1f, "mixing starts with a fade-in (first 0.5 ms peak %.4f, max step %.4f)",
+              startPeak, startStep);
+        app.freq = 1030.0;  // not phase-locked to the 10 ms blocks
+        for (int b = 0; b < 30 || (b < 80 && std::fabs(r.out[r.frames - 1]) < 0.3f); ++b) {
+            app.Write(480);
+            r.Process();
+        }
+        app.freq = 1000.0;
+        prev = r.out[r.frames - 1];
+        CHECK(std::fabs(prev) >= 0.3f, "heartbeat expires mid-waveform (last sample %.3f)", prev);
+        InterlockedExchange64(&h->appHeartbeatMs, static_cast<LONG64>(GetTickCount64()) - 2000);
+        float maxStep = 0.0f;
+        bool restSilent = true;
+        for (int b = 0; b < 3; ++b) {
+            r.Process();
+            for (UINT32 i = 0; i < r.frames; ++i) {
+                maxStep = (std::max)(maxStep, std::fabs(r.out[i] - prev));
+                prev = r.out[i];
+                if ((b > 0 || i >= 250) && r.out[i] != 0.0f) restSilent = false;
+            }
+        }
+        CHECK(maxStep < 0.1f, "decays without a step (max step %.4f, tone alone ~0.065)", maxStep);
+        CHECK(restSilent, "silent after the 5 ms fade");
+        r.Destroy();
+    }
+
+    // ---- Hostile values in the section -------------------------------------------------
+    printf("[hostile shared memory]\n");
+    {
+        Rig r;
+        CHECK(r.Create(factory, h, 2, 48000.0f), "48 kHz stereo instance");
+        app.amp = 0.5f;
+        app.Write(4800);
+        auto run = [&](int blocks) {
+            bool sane = true;
+            for (int b = 0; b < blocks; ++b) {
+                r.Voice(0.3f);
+                r.Process();
+                sane &= r.OutputSane();
+            }
+            return sane;
+        };
+        auto runWriting = [&](int blocks) {
+            bool sane = true;
+            for (int b = 0; b < blocks; ++b) {
+                app.Write(480);
+                r.Voice(0.3f);
+                r.Process();
+                sane &= r.OutputSane();
+            }
+            return sane;
+        };
+        CHECK(runWriting(20), "normal mixing");
+        const LONG64 w0 = h->writeFrame;
+        InterlockedExchange64(&h->writeFrame, -5);
+        app.Touch();
+        CHECK(run(5), "writeFrame negative");
+        InterlockedExchange64(&h->writeFrame, (std::numeric_limits<LONG64>::max)());
+        app.Touch();
+        CHECK(run(5), "writeFrame = INT64_MAX");
+        InterlockedExchange64(&h->writeFrame, w0);
+        CHECK(runWriting(20), "writeFrame restored");
+        InterlockedExchange64(&h->writeFrame, h->writeFrame - 10000);
+        CHECK(runWriting(20), "writeFrame jumps back by 10000 frames");
+        InterlockedExchange64(&h->writeFrame, h->writeFrame + 3000000);
+        CHECK(runWriting(20), "writeFrame jumps ahead past the whole ring");
+        const float nasty[] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                               -std::numeric_limits<float>::infinity(), 1e30f, -1e30f};
+        bool sane = true;
+        for (float v : nasty) {
+            for (int b = 0; b < 8; ++b) {
+                app.WriteRaw(v, 480);
+                r.Voice(0.3f);
+                r.Process();
+                sane &= r.OutputSane();
+            }
+        }
+        CHECK(sane, "NaN / Inf / 1e30 in the ring: output finite and within [-1, 1]");
+        CHECK(runWriting(20), "recovers with a normal tone");
+
+        // A heartbeat in the future (garbage) must not keep the mixing on.
+        bool voiceOnly = false;
+        sane = true;
+        for (int b = 0; b < 5; ++b) {
+            app.Write(480);
+            InterlockedExchange64(&h->appHeartbeatMs, (std::numeric_limits<LONG64>::max)());
+            r.Voice(0.3f);
+            r.Process();
+            sane &= r.OutputSane();
+            voiceOnly = r.OutputEqualsInput();
+        }
+        CHECK(sane && voiceOnly, "heartbeat = INT64_MAX -> voice only");
+        voiceOnly = false;
+        for (int b = 0; b < 5; ++b) {
+            app.Write(480);
+            InterlockedExchange64(&h->appHeartbeatMs, static_cast<LONG64>(GetTickCount64()) + 60000);
+            r.Voice(0.3f);
+            r.Process();
+            voiceOnly = r.OutputEqualsInput();
+        }
+        CHECK(voiceOnly, "heartbeat 60 s in the future -> voice only");
+
+        // The old micGain field (offset 48) is ignored: the voice passes unchanged even
+        // while the (silent) ring is being mixed in.
+        app.amp = 0.0f;
+        runWriting(20);
+        const float gains[] = {0.0f, std::numeric_limits<float>::quiet_NaN(), 1e30f, -1.0f};
+        bool untouched = true;
+        for (float g : gains) {
+            h->reservedMicGain = g;
+            app.Write(480);
+            r.Voice(0.3f);
+            r.Process();
+            untouched &= r.OutputEqualsInput() && h->slots[r.slot].mixing == 1;
+        }
+        h->reservedMicGain = 1.0f;
+        app.amp = 0.5f;
+        CHECK(untouched, "garbage at offset 48 (old micGain: 0, NaN, 1e30, -1) leaves the voice untouched");
+        r.Destroy();
+    }
+
+    // ---- Formats ------------------------------------------------------------------------
+    printf("[format matrix]\n");
+    {
+        struct Fmt {
+            UINT32 ch;
+            float rate;
+        } fmts[] = {{2, 48000.0f}, {1, 48000.0f}, {1, 16000.0f}, {1, 44100.0f}, {2, 96000.0f}, {4, 48000.0f}};
+        for (const Fmt& f : fmts) {
+            Rig r;
+            if (!r.Create(factory, h, f.ch, f.rate)) {
+                CHECK(false, "%u ch @ %.0f Hz: create/lock", f.ch, f.rate);
+                continue;
+            }
+            app.freq = 1000.0;
+            app.amp = 0.5f;
+            app.Write(4800);
+            std::vector<float> res;
+            bool channelsMatch = true, sane = true;
+            for (int b = 0; b < 150; ++b) {
+                app.Write(480);
+                r.Voice(0.0f);
+                r.Process();
+                sane &= r.OutputSane() && r.outP.u32ValidFrameCount == r.frames;
+                if (b < 20) continue;
+                for (UINT32 i = 0; i < r.frames; ++i) {
+                    const float v = r.out[static_cast<size_t>(i) * f.ch];
+                    res.push_back(v);
+                    for (UINT32 c = 1; c < f.ch; ++c)
+                        channelsMatch &= std::fabs(r.out[static_cast<size_t>(i) * f.ch + c] - v) < 1e-6f;
+                }
+            }
+            st = Analyze(res, f.rate);
+            CHECK(sane && channelsMatch && std::fabs(st.freq - 1000.0) < 10.0 &&
+                      std::fabs(st.rms - 0.5 / std::sqrt(2.0)) < 0.02 && r.Underruns(h) == 0,
+                  "%u ch @ %.0f Hz: %.1f Hz, rms %.4f, underruns %ld", f.ch, f.rate, st.freq, st.rms, r.Underruns(h));
+            r.Destroy();
+        }
+    }
+
+    // ---- Resampler quality ---------------------------------------------------------------
+    // 15 kHz at 48 kHz with the app clock 0.1% fast: the read position sweeps every
+    // fractional phase. Linear interpolation drops to ~0.56 of the level at phase 0.5;
+    // 4-point Hermite stays above ~0.75.
+    printf("[resampler: 15 kHz tone, 48k -> 48k, 0.1%% drift]\n");
+    {
+        Rig r;
+        CHECK(r.Create(factory, h, 1, 48000.0f), "48 kHz mono instance");
+        app.freq = 15000.0;
+        app.amp = 0.5f;
+        app.Write(4800);
+        std::vector<float> res;
+        for (int b = 0; b < 600; ++b) {
+            app.Write((b % 2 == 0) ? 481 : 480);
+            r.Voice(0.0f);
+            r.Process();
+            if (b >= 300) res.insert(res.end(), r.out.begin(), r.out.end());
+        }
+        double lo = 1e9, hi = 0.0;
+        for (size_t i = 0; i + 48 <= res.size(); i += 48) {
+            double s = 0.0;
+            for (size_t k = 0; k < 48; ++k) s += res[i + k] * res[i + k];
+            const double rms = std::sqrt(s / 48.0);
+            lo = (std::min)(lo, rms);
+            hi = (std::max)(hi, rms);
+        }
+        const double ratio = hi > 0 ? lo / hi : 0.0;
+        CHECK(ratio > 0.70, "level variation min/max = %.3f (linear ~0.56)", ratio);
+        app.freq = 1000.0;
+        r.Destroy();
+    }
+
+    // ---- DLL lifetime ----------------------------------------------------------------------
+    printf("[DllCanUnloadNow]\n");
+    {
+        IAudioProcessingObject* live = nullptr;
+        factory->CreateInstance(nullptr, __uuidof(IAudioProcessingObject), reinterpret_cast<void**>(&live));
+        CHECK(live && canUnload() == S_FALSE, "S_FALSE while an APO is alive");
+        if (live) live->Release();
+        CHECK(dllSuggestion && canUnload() == S_FALSE, "S_FALSE while a suggested media type is alive");
+        if (dllSuggestion) dllSuggestion->Release();
+    }
+    factory->Release();
     CHECK(canUnload() == S_OK, "DllCanUnloadNow after release");
 
     UnmapViewOfFile(h);

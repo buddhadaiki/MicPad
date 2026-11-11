@@ -83,6 +83,9 @@ public sealed class SoundViewModel : ObservableObject
         }
     }
 
+    /// <summary>Number of the latest play request for this sound (see MainViewModel.Toggle).</summary>
+    internal int LoadRequest { get; set; }
+
     public double Progress
     {
         get => _progress;

@@ -21,12 +21,21 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly AudioEngine _engine = new();
     private readonly LibraryData _data;
     private readonly Dispatcher _dispatcher;
-    private readonly DispatcherTimer _tick;
+    private readonly DispatcherTimer _progressTimer;
+    private readonly DispatcherTimer _statusTimer;
     private readonly DispatcherTimer _saveTimer;
     private readonly DispatcherTimer _toastTimer;
+    private readonly DispatcherTimer _micReloadTimer;
     private readonly Dictionary<string, SoundViewModel> _soundsById = new();
     private readonly HashSet<SoundViewModel> _playing = new();
-    private int _tickCount;
+    private readonly HashSet<SoundViewModel> _nowPlaying = new();
+    private int _idleTicks;
+    private int _pendingLoads;
+    private int _playRequest;
+    private int _importsRunning;
+    private bool _dirty;
+    private bool _minimized;
+    private bool _disposed;
 
     private FolderViewModel? _selectedFolder;
     private MicDevice? _selectedMic;
@@ -38,6 +47,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private StatusKind _statusKind = StatusKind.Idle;
     private bool _needsInstall;
     private string _installButtonText = "Instalar no microfone";
+    private bool _installButtonUpdates; // The action button runs "--update" instead of "--install".
     private bool _isInstalled;
     private bool _busy;
     private string _busyText = "";
@@ -60,20 +70,34 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _engine.MicGain = (float)_data.MicVolume;
         _engine.PhoneGain = (float)_data.PhoneVolume;
         _engine.MonitorGain = (float)_data.MonitorVolume;
+        _saveTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(600), DispatcherPriority.Background, (_, _) => SaveNow(), _dispatcher);
+        _saveTimer.Stop();
+        _toastTimer = new DispatcherTimer(TimeSpan.FromSeconds(7), DispatcherPriority.Background, (_, _) => Toast = null, _dispatcher);
+        _toastTimer.Stop();
+        // Plugging in a headset fires 2-4 device notifications in a row: reload the list once.
+        _micReloadTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(300), DispatcherPriority.Background, (_, _) => OnMicDevicesSettled(), _dispatcher);
+        _micReloadTimer.Stop();
+        // Progress only runs while something plays or loads; status pauses while minimized.
+        _progressTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(33), DispatcherPriority.Background, (_, _) => OnProgressTick(), _dispatcher);
+        _progressTimer.Stop();
+        _statusTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => RefreshStatus(), _dispatcher);
+        _statusTimer.Stop();
+
         _engine.Error += message => _dispatcher.BeginInvoke(() => ShowToast(message));
-        _engine.CaptureDevicesChanged += () => _dispatcher.BeginInvoke(ReloadMicDevices);
+        _engine.CaptureDevicesChanged += () => _dispatcher.BeginInvoke(() =>
+        {
+            if (_disposed) return;
+            _micReloadTimer.Stop();
+            _micReloadTimer.Start();
+        });
 
         ReloadMicDevices();
         _engine.Start();
         _monitorEnabled = _data.MonitorEnabled;
         if (_monitorEnabled) _engine.SetMonitor(true, _selectedMic?.Id);
 
-        _tick = new DispatcherTimer(TimeSpan.FromMilliseconds(33), DispatcherPriority.Background, (_, _) => OnTick(), _dispatcher);
-        _saveTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(600), DispatcherPriority.Background, (_, _) => SaveNow(), _dispatcher);
-        _saveTimer.Stop();
-        _toastTimer = new DispatcherTimer(TimeSpan.FromSeconds(7), DispatcherPriority.Background, (_, _) => Toast = null, _dispatcher);
-        _toastTimer.Stop();
         RefreshStatus();
+        _statusTimer.Start();
         _ = StartupAsync();
     }
 
@@ -215,9 +239,23 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
         foreach (var s in _soundsById.Values) s.IsLoading = false;
+        // A newer click on the same sound may still be loading when this one finishes:
+        // only the latest request of a sound turns its "carregando…" off.
+        int request = ++_playRequest;
+        sound.LoadRequest = request;
         sound.IsLoading = true;
-        await _engine.PlayAsync(sound.Id, sound.Path);
-        sound.IsLoading = false;
+        _pendingLoads++;
+        StartProgressTimer();
+        try
+        {
+            await _engine.PlayAsync(sound.Id, sound.Path);
+        }
+        finally
+        {
+            _pendingLoads--;
+            if (sound.LoadRequest == request) sound.IsLoading = false;
+            StartProgressTimer();
+        }
     }
 
     public void StopAll()
@@ -226,27 +264,39 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         foreach (var s in _soundsById.Values) s.IsLoading = false;
     }
 
-    private void OnTick()
+    private void StartProgressTimer()
+    {
+        if (_disposed) return;
+        _idleTicks = 0;
+        if (!_progressTimer.IsEnabled) _progressTimer.Start();
+    }
+
+    private void OnProgressTick()
     {
         var playing = _engine.GetPlaying();
-        var now = new HashSet<SoundViewModel>();
+        _nowPlaying.Clear();
         foreach (var (key, progress) in playing)
         {
             if (!_soundsById.TryGetValue(key, out var vm)) continue;
-            now.Add(vm);
+            _nowPlaying.Add(vm);
             vm.IsPlaying = true;
             vm.Progress = progress;
         }
         foreach (var vm in _playing)
         {
-            if (now.Contains(vm)) continue;
+            if (_nowPlaying.Contains(vm)) continue;
             vm.IsPlaying = false;
             vm.Progress = 0;
         }
         _playing.Clear();
-        _playing.UnionWith(now);
+        _playing.UnionWith(_nowPlaying);
 
-        if (++_tickCount % 15 == 0) RefreshStatus(); // ~2 Hz
+        // Nothing audible and nothing loading: keep going a few more ticks so the engine
+        // drops the voices that are still fading out, then stop until the next click.
+        if (_playing.Count > 0 || _pendingLoads > 0)
+            _idleTicks = 0;
+        else if (++_idleTicks >= 10)
+            _progressTimer.Stop();
     }
 
     // ---- Library editing ---------------------------------------------------------------
@@ -254,67 +304,117 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     /// <summary>Copies the files into the library (%APPDATA%\MicPad\sons) and adds them to a folder.</summary>
     public async void AddFiles(IEnumerable<string> paths, FolderViewModel? target = null)
     {
-        target ??= SelectedFolder ?? CreateFolder("Sons");
-        var files = new List<string>();
+        _importsRunning++;
+        try
+        {
+            var input = paths.ToList();
+            target ??= SelectedFolder;
+            // Snapshot of what the destination already has, taken here on the UI thread; the
+            // folder scan and the duplicate check run in the background against it.
+            var known = KnownPaths(target);
+            var (fresh, skipped) = await Task.Run(() => CollectNewFiles(input, known));
+            if (skipped > 0)
+                ShowToast(skipped == 1 ? "1 arquivo ignorado: não é um formato de áudio suportado."
+                    : $"{skipped} arquivos ignorados: não são formatos de áudio suportados.");
+            if (fresh.Count == 0) return;
+            if (fresh.Count > 5) ShowToast($"Copiando {fresh.Count} sons para a biblioteca…");
+
+            var copies = await Task.Run(() => fresh.Select(f => (Source: f, Copy: TryImport(f, out var err), Error: err)).ToList());
+
+            var added = new List<SoundViewModel>();
+            var failed = new List<string>();
+            HashSet<string>? inTarget = null;
+            foreach (var (source, copy, error) in copies)
+            {
+                if (copy == null)
+                {
+                    failed.Add($"{Path.GetFileName(source)}: {error}");
+                    continue;
+                }
+                // Only now, with something to add, pick (or create) the destination folder.
+                if (inTarget == null)
+                {
+                    if (target == null || !Folders.Contains(target)) target = SelectedFolder ?? CreateFolder("Sons");
+                    inTarget = KnownPaths(target);
+                }
+                if (inTarget.Contains(source) || inTarget.Contains(copy)) continue;
+                inTarget.Add(source);
+                inTarget.Add(copy);
+                var entry = new SoundEntry { Name = Path.GetFileNameWithoutExtension(source), Path = copy, SourcePath = source };
+                target!.Entry.Sounds.Add(entry);
+                var vm = new SoundViewModel(entry);
+                target.Sounds.Add(vm);
+                _soundsById[vm.Id] = vm;
+                added.Add(vm);
+            }
+            if (failed.Count > 0)
+                ShowToast(failed.Count == 1 ? $"Não consegui copiar {failed[0]}"
+                    : $"Não consegui copiar {failed.Count} arquivos (ex.: {failed[0]})");
+            else if (fresh.Count > 5)
+                DismissToast();
+            if (added.Count > 0)
+            {
+                SelectedFolder = target;
+                ScheduleSave();
+                _ = ProbeAllAsync(added);
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"Não consegui adicionar os sons: {ex.Message}");
+        }
+        finally
+        {
+            _importsRunning--;
+        }
+    }
+
+    /// <summary>True while files are still being copied into the library.</summary>
+    public bool IsImporting => _importsRunning > 0;
+
+    private static HashSet<string> KnownPaths(FolderViewModel? folder)
+    {
+        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (folder == null) return known;
+        foreach (var s in folder.Sounds)
+        {
+            known.Add(s.Path);
+            if (s.Entry.SourcePath != null) known.Add(s.Entry.SourcePath);
+        }
+        return known;
+    }
+
+    /// <summary>Runs in the background: expands folders, normalizes paths and drops repeats.</summary>
+    private static (List<string> Fresh, int Skipped) CollectNewFiles(List<string> paths, HashSet<string> known)
+    {
+        var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var fresh = new List<string>();
         int skipped = 0;
+
+        void Consider(string file)
+        {
+            string full = Path.GetFullPath(file);
+            if (!known.Contains(full) && seen.Add(full)) fresh.Add(full);
+        }
+
         foreach (var path in paths)
         {
             if (Directory.Exists(path))
             {
-                files.AddRange(Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories).Where(ClipDecoder.IsSupported));
+                foreach (var file in Directory.EnumerateFiles(path, "*", options))
+                    if (ClipDecoder.IsSupported(file)) Consider(file);
             }
             else if (ClipDecoder.IsSupported(path))
             {
-                files.Add(path);
+                Consider(path);
             }
             else
             {
                 skipped++;
             }
         }
-        if (skipped > 0)
-            ShowToast(skipped == 1 ? "1 arquivo ignorado: não é um formato de áudio suportado."
-                : $"{skipped} arquivos ignorados: não são formatos de áudio suportados.");
-
-        static bool AlreadyIn(FolderViewModel f, string full) => f.Sounds.Any(s =>
-            string.Equals(s.Path, full, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(s.Entry.SourcePath, full, StringComparison.OrdinalIgnoreCase));
-        var fresh = files.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase)
-            .Where(f => !AlreadyIn(target, f)).ToList();
-        if (fresh.Count == 0) return;
-        if (fresh.Count > 5) ShowToast($"Copiando {fresh.Count} sons para a biblioteca…");
-
-        var copies = await Task.Run(() => fresh.Select(f => (Source: f, Copy: TryImport(f, out var err), Error: err)).ToList());
-        if (!Folders.Contains(target)) target = SelectedFolder ?? CreateFolder("Sons");
-
-        var added = new List<SoundViewModel>();
-        var failed = new List<string>();
-        foreach (var (source, copy, error) in copies)
-        {
-            if (copy == null)
-            {
-                failed.Add($"{Path.GetFileName(source)}: {error}");
-                continue;
-            }
-            if (AlreadyIn(target, source) || AlreadyIn(target, copy)) continue;
-            var entry = new SoundEntry { Name = Path.GetFileNameWithoutExtension(source), Path = copy, SourcePath = source };
-            target.Entry.Sounds.Add(entry);
-            var vm = new SoundViewModel(entry);
-            target.Sounds.Add(vm);
-            _soundsById[vm.Id] = vm;
-            added.Add(vm);
-        }
-        if (failed.Count > 0)
-            ShowToast(failed.Count == 1 ? $"Não consegui copiar {failed[0]}"
-                : $"Não consegui copiar {failed.Count} arquivos (ex.: {failed[0]})");
-        else if (fresh.Count > 5)
-            DismissToast();
-        if (added.Count > 0)
-        {
-            SelectedFolder = target;
-            ScheduleSave();
-            _ = ProbeAllAsync(added);
-        }
+        return (fresh, skipped);
     }
 
     private static string? TryImport(string path, out string? error)
@@ -486,7 +586,43 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (changed && _monitorEnabled) _engine.SetMonitor(true, pick?.Id);
     }
 
+    private void OnMicDevicesSettled()
+    {
+        _micReloadTimer.Stop();
+        if (_disposed) return;
+        ReloadMicDevices();
+        RefreshStatus();
+    }
+
+    /// <summary>The window reports when it is minimized: the status check pauses meanwhile.</summary>
+    public void SetMinimized(bool minimized)
+    {
+        if (_disposed || minimized == _minimized) return;
+        _minimized = minimized;
+        if (minimized)
+        {
+            _statusTimer.Stop();
+        }
+        else
+        {
+            RefreshStatus();
+            _statusTimer.Start();
+        }
+    }
+
     public void RefreshStatus()
+    {
+        try
+        {
+            RefreshStatusCore();
+        }
+        catch (Exception ex)
+        {
+            Show(StatusKind.Problem, $"Não consegui verificar o efeito: {ex.Message}", needsInstall: false);
+        }
+    }
+
+    private void RefreshStatusCore()
     {
         var info = ApoInstaller.GetInfo(_selectedMic?.Id);
         var link = _engine.LinkStatus;
@@ -505,14 +641,19 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             Show(StatusKind.Problem, "Efeitos de áudio desativados neste microfone", needsInstall: true, "Corrigir");
         }
-        else if (link.Listeners > 0)
-        {
-            Show(StatusKind.Active, link.Listeners == 1 ? "Efeito ativo · 1 programa ouvindo"
-                : $"Efeito ativo · {link.Listeners} programas ouvindo", needsInstall: false);
-        }
         else
         {
-            Show(StatusKind.Idle, "Efeito instalado · nenhum programa usando o microfone", needsInstall: false);
+            // An outdated DLL keeps working: same dot color, plus a note and the update button.
+            var (kind, text) = link.Listeners > 0
+                ? (StatusKind.Active, link.Listeners == 1 ? "Efeito ativo · 1 programa ouvindo"
+                    : $"Efeito ativo · {link.Listeners} programas ouvindo")
+                : (StatusKind.Idle, "Efeito instalado · nenhum programa usando o microfone");
+            // The status area shows ~60 characters at the default window width.
+            if (info.Outdated)
+                Show(kind, kind == StatusKind.Active ? text + " · versão nova disponível" : "Efeito instalado · há uma versão nova do efeito",
+                    needsInstall: true, "Atualizar efeito", update: true);
+            else
+                Show(kind, text, needsInstall: false);
         }
 
         bool windowsListen = _selectedMic != null && ApoInstaller.IsListenEnabled(_selectedMic.Id);
@@ -523,12 +664,23 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             : null;
     }
 
-    private void Show(StatusKind kind, string text, bool needsInstall, string? buttonText = null)
+    private void Show(StatusKind kind, string text, bool needsInstall, string? buttonText = null, bool update = false)
     {
         StatusKind = kind;
         StatusText = text;
         NeedsInstall = needsInstall;
+        _installButtonUpdates = update;
         if (buttonText != null) InstallButtonText = buttonText;
+    }
+
+    /// <summary>The status bar's action button: installs on the mic, or updates the DLL when that is what it shows.</summary>
+    public Task RunInstallButtonAsync() => _installButtonUpdates ? UpdateAsync() : InstallAsync();
+
+    public async Task UpdateAsync()
+    {
+        await RunElevatedAsync("--update",
+            "Atualizando o efeito… o som do Windows reinicia por alguns segundos.",
+            "Pronto! O efeito foi atualizado.");
     }
 
     public async Task InstallAsync()
@@ -567,10 +719,22 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            Busy = false;
-            await Task.Delay(800);
-            _engine.RestartDevices();
-            RefreshStatus();
+            // Busy stays on until the devices are back: otherwise the button accepts another
+            // click in the meantime and opens a second UAC prompt.
+            try
+            {
+                await Task.Delay(800);
+                await Task.Run(_engine.RestartDevices);
+                RefreshStatus();
+            }
+            catch (Exception ex)
+            {
+                ShowToast($"Erro: {ex.Message}");
+            }
+            finally
+            {
+                Busy = false;
+            }
         }
     }
 
@@ -591,27 +755,46 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void ScheduleSave()
     {
-        _saveTimer?.Stop();
-        _saveTimer?.Start();
+        _dirty = true;
+        if (_disposed) return;
+        _saveTimer.Stop();
+        _saveTimer.Start();
     }
 
     private void SaveNow()
     {
+        if (Flush() is { } error) ShowToast($"Não consegui salvar a biblioteca: {error}");
+    }
+
+    /// <summary>
+    /// Saves pending changes right away. Safe to call any number of times (closing, session
+    /// end, exit): it only writes when something changed. Returns the error message, if any.
+    /// </summary>
+    public string? Flush()
+    {
         _saveTimer.Stop();
+        if (!_dirty) return null;
         try
         {
             LibraryStore.Save(_data);
+            _dirty = false;
+            return null;
         }
         catch (Exception ex)
         {
-            ShowToast($"Não consegui salvar a biblioteca: {ex.Message}");
+            return ex.Message;
         }
     }
 
     public void Dispose()
     {
-        _tick.Stop();
-        SaveNow();
+        if (_disposed) return;
+        _disposed = true;
+        _progressTimer.Stop();
+        _statusTimer.Stop();
+        _micReloadTimer.Stop();
+        _toastTimer.Stop();
+        Flush(); // The window already reported a failure of its own final save.
         _engine.Dispose();
     }
 }

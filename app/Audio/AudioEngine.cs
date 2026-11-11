@@ -16,24 +16,35 @@ namespace MicPad.Audio;
 public sealed class AudioEngine : IDisposable
 {
     private const int FadeFrames = 480; // 10 ms
-    private const int MonitorTargetFrames = 1440; // 30 ms
-    private const int MonitorMaxFrames = 4800; // 100 ms
+    private const int MonitorMaxRetries = 6;
 
     private readonly ClipDecoder _decoder = new();
     private readonly MicRingWriter _writer;
     private readonly PhoneMixProvider _phoneMix;
     private readonly StereoFifo _monitorFifo = new(SharedMemoryLayout.SampleRate);
+    private readonly MonitorReader _monitorReader;
     private readonly object _sync = new();
     private readonly MMDeviceEnumerator _enumerator = new();
     private readonly DeviceNotifications _notifications;
 
     private volatile Voice[] _voices = Array.Empty<Voice>();
+
+    // Play requests. A newer request (or a stop that concerns it) discards the one still
+    // decoding. Lock order: _requestSync, then _sync.
+    private readonly object _requestSync = new();
     private int _requestSeq;
+    private string? _pendingKey;
+    private CancellationTokenSource? _pendingCancel;
+
     private WasapiOut? _output;
     private volatile bool _outputRunning;
+    private int _outputRestartPending;
+    private bool _outputErrorReported;
+
     private RawMicCapture? _capture;
     private string? _monitorDeviceId;
-    private bool _disposed;
+    private int _monitorAttempts;
+    private volatile bool _disposed;
 
     private volatile float _micGain = 0.7f;
     private volatile float _phoneGain = 0.5f;
@@ -44,6 +55,8 @@ public sealed class AudioEngine : IDisposable
     public AudioEngine()
     {
         _writer = new MicRingWriter(RenderMic);
+        _writer.Error += message => Error?.Invoke(message);
+        _monitorReader = new MonitorReader(_monitorFifo);
         _phoneMix = new PhoneMixProvider(this);
         _notifications = new DeviceNotifications(this);
     }
@@ -51,7 +64,10 @@ public sealed class AudioEngine : IDisposable
     /// <summary>Raised (on a background thread) with a user-facing message.</summary>
     public event Action<string>? Error;
 
-    /// <summary>Raised (on a background thread) when a microphone is plugged in, removed, enabled or disabled.</summary>
+    /// <summary>
+    /// Raised (on a background thread) when a microphone is plugged in, removed, enabled or
+    /// disabled, and when the Windows default microphone changes.
+    /// </summary>
     public event Action? CaptureDevicesChanged;
 
     public float MicGain { get => _micGain; set => _micGain = Math.Clamp(value, 0f, 2f); }
@@ -74,6 +90,7 @@ public sealed class AudioEngine : IDisposable
 
     public void Start()
     {
+        RealtimeTuning.ConfigureProcess();
         _writer.Start();
         StartOutput();
         try
@@ -90,45 +107,90 @@ public sealed class AudioEngine : IDisposable
 
     public async Task PlayAsync(string key, string path)
     {
-        int request = Interlocked.Increment(ref _requestSeq);
-        SoundClip clip;
+        var cancel = new CancellationTokenSource();
+        int request;
+        lock (_requestSync)
+        {
+            request = ++_requestSeq;
+            _pendingCancel?.Cancel(); // the previous click no longer matters
+            _pendingCancel = cancel;
+            _pendingKey = key;
+        }
         try
         {
-            clip = await Task.Run(() => _decoder.GetOrDecode(path)).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            Error?.Invoke($"Não consegui abrir \"{Path.GetFileName(path)}\": {ex.Message}");
-            return;
-        }
-        if (request != Volatile.Read(ref _requestSeq) || _disposed) return; // superseded
-
-        lock (_sync)
-        {
-            // The new sound waits for the interrupted ones to fade out, so the two never
-            // overlap at full volume (that could clip the microphone for a moment).
-            bool interrupting = false;
-            foreach (var v in _voices)
+            SoundClip clip;
+            try
             {
-                if (v.Mic.Done == 0 || v.Phone.Done == 0) interrupting = true;
-                v.StopRequested = true;
+                clip = await Task.Run(() => _decoder.GetOrDecodeAsync(path, cancel.Token)).ConfigureAwait(false);
             }
-            var list = new List<Voice>(_voices) { new Voice(key, clip, interrupting ? FadeFrames : 0) };
-            _voices = list.ToArray();
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+            {
+                return; // superseded or stopped while loading
+            }
+            catch (Exception ex)
+            {
+                if (!cancel.IsCancellationRequested)
+                    Error?.Invoke($"Não consegui abrir \"{Path.GetFileName(path)}\": {ex.Message}");
+                return;
+            }
+
+            lock (_requestSync)
+            {
+                if (request != _requestSeq || _disposed) return; // superseded
+                lock (_sync)
+                {
+                    // The new sound waits for the interrupted ones to fade out, so the two never
+                    // overlap at full volume (that could clip the microphone for a moment).
+                    bool interrupting = false;
+                    foreach (var v in _voices)
+                    {
+                        if (v.Mic.Done == 0 || v.Phone.Done == 0) interrupting = true;
+                        v.StopRequested = true;
+                    }
+                    var list = new List<Voice>(_voices) { new Voice(key, clip, interrupting ? FadeFrames : 0) };
+                    _voices = list.ToArray();
+                }
+            }
+        }
+        finally
+        {
+            lock (_requestSync)
+            {
+                if (_pendingCancel == cancel)
+                {
+                    _pendingCancel = null;
+                    _pendingKey = null;
+                }
+            }
+            cancel.Dispose();
         }
     }
 
+    /// <summary>Stops the sound <paramref name="key"/>, and discards it if it is still loading. Other sounds being loaded are not affected.</summary>
     public void Stop(string key)
     {
-        Interlocked.Increment(ref _requestSeq);
-        foreach (var v in _voices)
-            if (v.Key == key) v.StopRequested = true;
+        lock (_requestSync)
+        {
+            if (_pendingKey == key) CancelPendingLocked();
+            foreach (var v in _voices)
+                if (v.Key == key) v.StopRequested = true;
+        }
     }
 
     public void StopAll()
     {
-        Interlocked.Increment(ref _requestSeq);
-        foreach (var v in _voices) v.StopRequested = true;
+        lock (_requestSync)
+        {
+            CancelPendingLocked();
+            foreach (var v in _voices) v.StopRequested = true;
+        }
+    }
+
+    private void CancelPendingLocked()
+    {
+        _requestSeq++;
+        _pendingCancel?.Cancel();
+        _pendingKey = null;
     }
 
     /// <summary>Sounds currently audible with their progress (0..1). Also drops finished voices.</summary>
@@ -167,20 +229,62 @@ public sealed class AudioEngine : IDisposable
     {
         lock (_sync)
         {
-            if (enabled == _monitorEnabled && micDeviceId == _monitorDeviceId && (_capture != null) == enabled)
+            // A capture that stopped with an error (device invalidated when the audio service
+            // restarts, headset reconnected) is replaced even when nothing else changed.
+            bool current = enabled ? _capture is { Error: null } : _capture == null;
+            if (enabled == _monitorEnabled && micDeviceId == _monitorDeviceId && current)
                 return;
             _capture?.Dispose();
             _capture = null;
             _monitorFifo.Clear();
             _monitorEnabled = enabled;
             _monitorDeviceId = micDeviceId;
-            if (!enabled) return;
-
-            var capture = new RawMicCapture(micDeviceId, (buffer, frames) => _monitorFifo.Write(buffer, frames));
-            capture.Failed += () => Error?.Invoke(capture.Error ?? "Falha ao ouvir o microfone.");
-            capture.Start();
-            _capture = capture;
+            _monitorAttempts = 0;
+            if (!enabled || _disposed) return;
+            StartCaptureLocked();
         }
+    }
+
+    private void StartCaptureLocked()
+    {
+        var capture = new RawMicCapture(_monitorDeviceId, (buffer, frames) => _monitorFifo.Write(buffer, frames));
+        // Raised on the capture thread, which Dispose (called under _sync) waits for: taking
+        // _sync there could stall both for the whole Join timeout. Handle it on the pool.
+        capture.Failed += () => ThreadPool.QueueUserWorkItem(_ => OnCaptureFailed(capture));
+        capture.Start();
+        _capture = capture;
+    }
+
+    /// <summary>
+    /// The capture thread ended with an error. While the monitor stays on, it is reopened a
+    /// few times with growing delays. The user hears about it when the microphone could not
+    /// be opened at all, or when the retries run out.
+    /// </summary>
+    private void OnCaptureFailed(RawMicCapture failed)
+    {
+        int attempt;
+        lock (_sync)
+        {
+            if (_disposed || !_monitorEnabled || _capture != failed) return;
+            if (failed.Delivered) _monitorAttempts = 0; // it was working: a fresh series
+            attempt = ++_monitorAttempts;
+        }
+        if ((attempt == 1 && !failed.Delivered) || attempt > MonitorMaxRetries)
+            Error?.Invoke(failed.Error ?? "Falha ao ouvir o microfone.");
+        if (attempt > MonitorMaxRetries) return;
+
+        var delay = TimeSpan.FromMilliseconds(Math.Min(500 * (1 << (attempt - 1)), 8000));
+        _ = Task.Delay(delay).ContinueWith(_ =>
+        {
+            lock (_sync)
+            {
+                if (_disposed || !_monitorEnabled || _capture != failed) return;
+                failed.Dispose();
+                _capture = null;
+                _monitorFifo.Clear();
+                StartCaptureLocked();
+            }
+        }, TaskScheduler.Default);
     }
 
     // ---- Mixing -------------------------------------------------------------------
@@ -200,7 +304,7 @@ public sealed class AudioEngine : IDisposable
         float gain = soundsViaMonitor ? 0f : _phoneGain;
         foreach (var v in _voices) MixVoice(v, ref v.Phone, buffer, offset, frames, gain);
 
-        if (monitor) _phoneMix.MixMonitor(buffer, offset, frames);
+        if (monitor) _monitorReader.Mix(buffer, offset, frames, _monitorGain);
 
         int end = offset + frames * 2;
         for (int i = offset; i < end; i++)
@@ -263,11 +367,17 @@ public sealed class AudioEngine : IDisposable
                 output.Play();
                 _output = output;
                 _outputRunning = true;
+                _outputErrorReported = false;
             }
             catch (Exception ex)
             {
                 _outputRunning = false;
-                Error?.Invoke($"Sem saída de áudio para o fone: {ex.Message}");
+                // Without a playback device every retry fails the same way: say it once.
+                if (!_outputErrorReported)
+                {
+                    _outputErrorReported = true;
+                    Error?.Invoke($"Sem saída de áudio para o fone: {ex.Message}");
+                }
                 ScheduleOutputRestart(TimeSpan.FromSeconds(3));
             }
         }
@@ -296,31 +406,38 @@ public sealed class AudioEngine : IDisposable
         if (!_disposed) ScheduleOutputRestart(TimeSpan.FromSeconds(1));
     }
 
+    /// <summary>Schedules one reopening of the playback device; requests made while one is pending are merged into it.</summary>
     private void ScheduleOutputRestart(TimeSpan delay)
     {
-        _ = Task.Delay(delay).ContinueWith(_ => { if (!_disposed) StartOutput(); }, TaskScheduler.Default);
+        if (Interlocked.Exchange(ref _outputRestartPending, 1) == 1) return;
+        _ = Task.Delay(delay).ContinueWith(_ =>
+        {
+            Volatile.Write(ref _outputRestartPending, 0);
+            if (!_disposed) StartOutput();
+        }, TaskScheduler.Default);
     }
 
     /// <summary>Re-opens playback and monitor devices (after the audio service restarts).</summary>
     public void RestartDevices()
     {
         StartOutput();
-        bool monitor;
-        string? id;
         lock (_sync)
         {
-            monitor = _monitorEnabled;
-            id = _monitorDeviceId;
+            // One locked section: a microphone chosen meanwhile by the UI (SetMonitor) is the
+            // one reopened, never the id read before it.
             _capture?.Dispose();
             _capture = null;
-            _monitorEnabled = false;
+            _monitorFifo.Clear();
+            _monitorAttempts = 0;
+            if (!_monitorEnabled || _disposed) return;
+            StartCaptureLocked();
         }
-        if (monitor) SetMonitor(true, id);
     }
 
     public void Dispose()
     {
         _disposed = true;
+        StopAll();
         try
         {
             _enumerator.UnregisterEndpointNotificationCallback(_notifications);
@@ -371,7 +488,6 @@ public sealed class AudioEngine : IDisposable
     private sealed class PhoneMixProvider : ISampleProvider
     {
         private readonly AudioEngine _engine;
-        private bool _primed;
 
         public PhoneMixProvider(AudioEngine engine) => _engine = engine;
 
@@ -392,21 +508,6 @@ public sealed class AudioEngine : IDisposable
             for (int i = frames * 2; i < count; i++) buffer[offset + i] = 0f;
             return count;
         }
-
-        public void MixMonitor(float[] buffer, int offset, int frames)
-        {
-            var fifo = _engine._monitorFifo;
-            int available = fifo.Count;
-            if (available > MonitorMaxFrames)
-            {
-                fifo.Discard(available - MonitorTargetFrames);
-                available = MonitorTargetFrames;
-            }
-            if (!_primed && available >= MonitorTargetFrames / 2) _primed = true;
-            if (!_primed) return;
-            int got = fifo.MixInto(buffer, offset, frames, _engine._monitorGain);
-            if (got < frames) _primed = false;
-        }
     }
 
     private sealed class DeviceNotifications : IMMNotificationClient
@@ -417,9 +518,11 @@ public sealed class AudioEngine : IDisposable
 
         public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
         {
-            if (role != Role.Multimedia) return;
-            if (flow == DataFlow.Render)
+            // Windows reports each role separately; Console and Multimedia change together.
+            if (flow == DataFlow.Render && role == Role.Multimedia)
                 _engine.ScheduleOutputRestart(TimeSpan.FromMilliseconds(300));
+            else if (flow == DataFlow.Capture && role == Role.Console)
+                _engine.CaptureDevicesChanged?.Invoke(); // the "Windows default" label follows it
         }
 
         public void OnDeviceStateChanged(string deviceId, DeviceState newState) => Changed(deviceId);

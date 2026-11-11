@@ -17,7 +17,7 @@
             <Setter Property="Foreground" Value="{StaticResource FgMuted}" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="AllowDrop" Value="True" />
-            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="FocusVisualStyle" Value="{StaticResource FolderFocusRing}" />
             <EventSetter Event="Drop" Handler="Folder_Drop" />
             <EventSetter Event="DragOver" Handler="Folder_DragOver" />
             <EventSetter Event="PreviewMouseLeftButtonDown" Handler="Folder_MouseDown" />
@@ -51,15 +51,16 @@
             <Setter Property="Margin" Value="0,0,12,12" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="AllowDrop" Value="True" />
-            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="FocusVisualStyle" Value="{StaticResource TileFocusRing}" />
             <Setter Property="ToolTip" Value="{Binding Path=Path}" />
             <Setter Property="AutomationProperties.Name" Value="{Binding Name}" />
             <EventSetter Event="Click" Handler="Tile_Click" />
             <EventSetter Event="PreviewMouseLeftButtonDown" Handler="Tile_MouseDown" />
             <EventSetter Event="MouseMove" Handler="Tile_MouseMove" />
             <EventSetter Event="Drop" Handler="Tile_Drop" />
-            <EventSetter Event="DragOver" Handler="Tile_DragOver" />
+            <EventSetter Event="DragOver" Handler="SoundArea_DragOver" />
             <EventSetter Event="MouseRightButtonUp" Handler="Tile_RightUp" />
+            <EventSetter Event="KeyDown" Handler="Tile_KeyDown" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -129,13 +130,14 @@
                     <StackPanel Orientation="Horizontal">
                         <Ellipse Width="9" Height="9" Margin="0,1,8,0" VerticalAlignment="Center"
                                  Fill="{Binding StatusKind, Converter={StaticResource StatusBrush}}" />
-                        <TextBlock Text="{Binding StatusText}" FontWeight="SemiBold" VerticalAlignment="Center" />
+                        <TextBlock Text="{Binding StatusText}" FontWeight="SemiBold" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding StatusText}" />
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                         <ComboBox Width="210" Height="28" ItemsSource="{Binding MicDevices}" SelectedItem="{Binding SelectedMic}"
-                                  DropDownOpened="MicCombo_DropDownOpened" ToolTip="Microfone onde os sons entram" />
+                                  ToolTip="Microfone onde os sons entram" />
                         <Button Style="{StaticResource AccentButton}" Margin="10,0,0,0" Padding="12,5" Content="{Binding InstallButtonText}"
-                                Visibility="{Binding NeedsInstall, Converter={StaticResource BoolToVis}}" Click="Install_Click" />
+                                Visibility="{Binding NeedsInstall, Converter={StaticResource BoolToVis}}" Click="InstallButton_Click" />
                     </StackPanel>
                 </StackPanel>
 
@@ -144,7 +146,7 @@
                         <TextBlock DockPanel.Dock="Right" Text="{Binding MicVolume, StringFormat={}{0:0}%}" Foreground="{StaticResource FgMuted}" FontSize="12" />
                         <TextBlock Text="No mic" FontSize="12" ToolTip="Volume dos sons que os outros ouvem" />
                     </DockPanel>
-                    <Slider Margin="0,6,0,0" Value="{Binding MicVolume}" />
+                    <Slider Margin="0,6,0,0" Value="{Binding MicVolume}" AutomationProperties.Name="Volume no microfone" />
                 </StackPanel>
 
                 <StackPanel Grid.Column="2" Width="140" Margin="24,0,0,0" VerticalAlignment="Center">
@@ -152,7 +154,7 @@
                         <TextBlock DockPanel.Dock="Right" Text="{Binding PhoneVolume, StringFormat={}{0:0}%}" Foreground="{StaticResource FgMuted}" FontSize="12" />
                         <TextBlock Text="No fone" FontSize="12" ToolTip="Volume dos sons que você ouve" />
                     </DockPanel>
-                    <Slider Margin="0,6,0,0" Value="{Binding PhoneVolume}" />
+                    <Slider Margin="0,6,0,0" Value="{Binding PhoneVolume}" AutomationProperties.Name="Volume no fone" />
                 </StackPanel>
 
                 <StackPanel Grid.Column="3" Width="160" Margin="28,0,0,0" VerticalAlignment="Center">
@@ -164,14 +166,15 @@
                             <TextBlock Text="Ouvir meu mic" FontSize="12" />
                         </ToggleButton>
                     </DockPanel>
-                    <Slider Margin="0,6,0,0" Value="{Binding MonitorVolume}" IsEnabled="{Binding MonitorEnabled}" />
+                    <Slider Margin="0,6,0,0" Value="{Binding MonitorVolume}" IsEnabled="{Binding MonitorEnabled}"
+                            AutomationProperties.Name="Volume do retorno" />
                 </StackPanel>
 
                 <Button Grid.Column="4" Style="{StaticResource DangerButton}" Margin="28,0,0,0" Padding="16,9" VerticalAlignment="Center"
                         Content="Parar tudo" Click="StopAll_Click" ToolTip="Parar todos os sons (Esc)" />
 
                 <Button x:Name="MoreButton" Grid.Column="5" Style="{StaticResource GhostButton}" Margin="8,0,-8,0" VerticalAlignment="Center"
-                        Click="More_Click" ToolTip="Mais opções">
+                        Click="More_Click" ToolTip="Mais opções" AutomationProperties.Name="Mais opções">
                     <TextBlock Text="⋯" FontSize="20" Foreground="{StaticResource FgMuted}" Margin="0,-6,0,0" />
                     <Button.ContextMenu>
                         <ContextMenu>
@@ -295,12 +298,14 @@
             <DockPanel>
                 <Button DockPanel.Dock="Right" Style="{StaticResource GhostButton}" Padding="8,2" Margin="12,0,0,0" Content="Fechar"
                         Click="DismissToast_Click" FontSize="12" />
-                <TextBlock Text="{Binding Toast}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding Toast}" TextWrapping="Wrap" VerticalAlignment="Center"
+                           AutomationProperties.LiveSetting="Polite" />
             </DockPanel>
         </Border>
 
         <!-- Busy overlay -->
-        <Border Grid.RowSpan="3" Background="#CC0E1013" Visibility="{Binding Busy, Converter={StaticResource BoolToVis}}">
+        <Border x:Name="BusyOverlay" Grid.RowSpan="3" Background="#CC0E1013" Visibility="{Binding Busy, Converter={StaticResource BoolToVis}}"
+                Focusable="True" FocusVisualStyle="{x:Null}" AutomationProperties.Name="{Binding BusyText}">
             <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="420">
                 <TextBlock Text="Só um instante" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center" />
                 <TextBlock Text="{Binding BusyText}" Foreground="{StaticResource FgMuted}" TextWrapping="Wrap" TextAlignment="Center" Margin="0,8,0,0" />

@@ -1,8 +1,10 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.ServiceProcess;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
@@ -11,92 +13,223 @@ namespace MicPad.Install;
 public readonly record struct ApoInstallInfo(bool Registered, bool AttachedToMic, bool EffectsDisabled)
 {
     public bool Ready => Registered && AttachedToMic && !EffectsDisabled;
+
+    /// <summary>
+    /// The effect is registered, but not from the expected place or with a DLL different from the
+    /// one that ships with this app (an app update is waiting to replace it: "--update").
+    /// False when the app has no DLL to compare with.
+    /// </summary>
+    public bool Outdated { get; init; }
 }
 
 /// <summary>
 /// Installs the MicPad APO the same way Windows audio effects are installed:
-///  1. copies MicPadApo.dll to Program Files\MicPad and registers it (COM + APO keys);
+///  1. copies apo\MicPadApo.dll (shipped with the app) to Program Files\MicPad and registers it
+///     (COM + APO keys);
 ///  2. appends its CLSID to the microphone's composite mode-effect list
 ///     (PKEY_CompositeFX_ModeEffectClsid, Windows 11) after backing up the values it touches.
 ///     A mode effect (MFX) runs once per processing mode for every app that opens the mic in
 ///     that mode; RAW is left out, so MicPad's own monitor hears the voice without the sounds.
 ///     Earlier versions used the stream-effect list (SFX), which some drivers/setups never run;
-///     the installer moves MicPad out of it;
+///     the installer moves MicPad out of it (see <see cref="EndpointEffects"/>);
 ///  3. restarts the Windows audio service so audiodg.exe loads it.
-/// Everything except <see cref="GetInfo"/> needs administrator rights.
+/// Everything except <see cref="GetInfo"/> and <see cref="IsListenEnabled"/> needs administrator rights.
 /// </summary>
 public static class ApoInstaller
 {
     public const string Clsid = "{BB6DD259-C6E6-406E-8D61-222D6CE86900}";
 
-    private const string CompositeSfxKey = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},13";
-    private const string CompositeMfxKey = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14";
-    private const string CompositeEfxKey = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15";
-    private const string LegacySfxKey = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5";
-    private const string LegacyMfxKey = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},6";
-    private const string SfxModesKey = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},5";
-    private const string MfxModesKey = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},6";
-    private const string DisableSysFxKey = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
-    private const string ModeDefault = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
-    private const string ModeRaw = "{9E90EA20-B493-4FD1-A1A8-7E1361A956CF}";
-
     private const string CaptureRoot = @"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
     private const string StateRoot = @"SOFTWARE\MicPad";
-    private const string AbsentMarker = "<absent>";
+    private const string InprocServerKey = $@"SOFTWARE\Classes\CLSID\{Clsid}\InprocServer32";
+    private const long MaxLogBytes = 1024 * 1024;
 
     public static string InstallDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "MicPad");
 
+    /// <summary>Where the registered effect DLL lives (the path in InprocServer32).</summary>
     public static string InstalledDllPath => Path.Combine(InstallDir, "MicPadApo.dll");
 
-    public static string LogPath =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "MicPad", "install.log");
+    /// <summary>
+    /// The effect DLL that ships with the app, in a subfolder: the app may itself be installed
+    /// in Program Files\MicPad, next to <see cref="InstalledDllPath"/>.
+    /// </summary>
+    public static string BundledDllPath => Path.Combine(AppContext.BaseDirectory, "apo", "MicPadApo.dll");
+
+    /// <summary>C:\ProgramData\MicPad: install.log and the effect's log folder.</summary>
+    public static string DataDir =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "MicPad");
+
+    public static string LogPath => Path.Combine(DataDir, "install.log");
+
+    /// <summary>install.log is moved here when it passes 1 MB.</summary>
+    public static string OldLogPath => Path.Combine(DataDir, "install.old.log");
 
     /// <summary>Where the effect (running inside audiodg as LocalService) writes its own log.</summary>
-    public static string ApoLogDir =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "MicPad", "apo");
+    public static string ApoLogDir => Path.Combine(DataDir, "apo");
 
     public static string ApoLogPath => Path.Combine(ApoLogDir, "apo.log");
 
-    private static void PrepareApoLogDir()
+    private static bool _dataDirsSecured;
+
+    /// <summary>
+    /// Creates C:\ProgramData\MicPad and \apo, or takes over the existing ones, and locks them
+    /// down (<see cref="SecureFolders"/>): refuses junctions/links, protected ACL (SYSTEM and
+    /// Administrators full control, Users read, LocalService Modify on \apo only). Elevated
+    /// only; called before anything is written there.
+    /// </summary>
+    public static void SecureDataDirs()
     {
+        if (_dataDirsSecured) return;
+        TryEnablePrivilege("SeTakeOwnershipPrivilege");
+        TryEnablePrivilege("SeRestorePrivilege");
+        TryEnablePrivilege("SeBackupPrivilege");
+        using (SecureFolders.Secure(DataDir, modifier: null, takeOwnership: true))
+        using (SecureFolders.Secure(ApoLogDir, SecureFolders.LocalService, takeOwnership: true))
+        {
+            var warnings = new[] { LogPath, OldLogPath, ApoLogPath }
+                .Select(f => SecureFolders.SanitizeFile(f, takeOwnership: true))
+                .Where(w => w != null)
+                .ToList();
+            _dataDirsSecured = true;
+            _logDisabled = false;
+            foreach (var warning in warnings) Log($"Aviso: {warning}");
+        }
+    }
+
+    /// <summary>
+    /// <see cref="SecureDataDirs"/> as the helper commands use it: a log folder must never keep
+    /// the effect from being installed, updated or removed. Any failure turns the log off and
+    /// the command goes on (nothing more is created or granted in those folders). Only a folder
+    /// that is a junction/link or not a folder (<see cref="UnsafeFolderException"/>) is thrown,
+    /// and only when <paramref name="unsafeIsFatal"/> (install, update; not the uninstall, which
+    /// is how a broken microphone gets fixed). Tried once per process.
+    /// </summary>
+    public static bool TrySecureDataDirs(bool unsafeIsFatal = false) => TrySecureDataDirs(SecureDataDirs, unsafeIsFatal);
+
+    /// <summary><see cref="TrySecureDataDirs(bool)"/> with the securing step passed in (tests).</summary>
+    internal static bool TrySecureDataDirs(Action secure, bool unsafeIsFatal)
+    {
+        if (_dataDirsSecured) return true;
+        if (_dataDirsFailed) return false;
+        bool ok;
+        Exception? error;
         try
         {
-            var dir = Directory.CreateDirectory(ApoLogDir);
-            var acl = dir.GetAccessControl();
-            acl.AddAccessRule(new FileSystemAccessRule(
-                new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalServiceSid, null),
-                FileSystemRights.Modify, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                PropagationFlags.None, AccessControlType.Allow));
-            dir.SetAccessControl(acl);
+            ok = ProtectOrDisableLog(secure, unsafeIsFatal, out error);
+        }
+        catch
+        {
+            // Unsafe folder on install/update: the command stops, and its error must not be
+            // written (as administrator) into the folder that was just found unsafe.
+            _logDisabled = true;
+            throw;
+        }
+        if (!ok)
+        {
+            _dataDirsFailed = true;
+            _logDisabled = true;
+            Debug.WriteLine($"Pasta de log não protegida, log desligado: {error?.Message}");
+        }
+        return ok;
+    }
+
+    /// <summary>
+    /// The decision behind <see cref="TrySecureDataDirs(bool)"/>, apart so it can be tested without
+    /// administrator rights: runs <paramref name="secure"/>; false (log off, go on) on any
+    /// failure, except <see cref="UnsafeFolderException"/> when <paramref name="unsafeIsFatal"/>,
+    /// which is rethrown.
+    /// </summary>
+    public static bool ProtectOrDisableLog(Action secure, bool unsafeIsFatal, out Exception? error)
+    {
+        error = null;
+        try
+        {
+            secure();
+            return true;
+        }
+        catch (UnsafeFolderException) when (unsafeIsFatal)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            error = ex;
+            return false;
+        }
+    }
+
+    private static bool _dataDirsFailed;
+    private static bool _logDisabled;
+
+    /// <summary>True once the log was turned off (folder not secured or found unsafe).</summary>
+    internal static bool LogDisabled => _logDisabled;
+
+    private static void TrimApoLog()
+    {
+        if (!_dataDirsSecured) return; // never touch a log folder that could not be locked down
+        try
+        {
             if (File.Exists(ApoLogPath) && new FileInfo(ApoLogPath).Length > 512 * 1024) File.Delete(ApoLogPath);
         }
         catch (Exception ex)
         {
-            Log($"Aviso: não consegui preparar a pasta de log do efeito: {ex.Message}");
+            Log($"Aviso: não consegui limpar o log do efeito: {ex.Message}");
         }
     }
 
-    /// <summary>"{0.0.1.00000000}.{guid}" → "{guid}"</summary>
-    public static string EndpointKey(string deviceId)
+    // ---- Microphone ids --------------------------------------------------------------
+
+    private static readonly Regex EndpointGuid = new(
+        @"^\{[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\}\z", RegexOptions.CultureInvariant);
+
+    private static readonly Regex DeviceIdPrefix = new(
+        @"^\{[0-9]+\.[0-9]+\.[0-9]+\.[0-9a-fA-F]{8}\}\.", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Accepts the full MMDevice id ("{0.0.1.00000000}.{guid}") or just "{guid}" and gives the
+    /// "{guid}" that names the endpoint's key under MMDevices. Anything else is refused: the id
+    /// becomes part of registry paths written with the restore privilege.
+    /// </summary>
+    public static bool TryGetEndpointKey(string? deviceId, out string endpoint)
     {
-        int i = deviceId.LastIndexOf('{');
-        return i >= 0 ? deviceId[i..] : deviceId;
+        endpoint = "";
+        if (string.IsNullOrEmpty(deviceId)) return false;
+        var prefix = DeviceIdPrefix.Match(deviceId);
+        string candidate = prefix.Success ? deviceId[prefix.Length..] : deviceId;
+        if (!EndpointGuid.IsMatch(candidate)) return false;
+        endpoint = candidate;
+        return true;
     }
+
+    /// <summary>"{0.0.1.00000000}.{guid}" → "{guid}"; throws <see cref="ArgumentException"/> for anything else.</summary>
+    public static string EndpointKey(string deviceId) =>
+        TryGetEndpointKey(deviceId, out var endpoint)
+            ? endpoint
+            : throw new ArgumentException($"ID de microfone inválido: {deviceId}", nameof(deviceId));
+
+    // ---- Status (no admin needed) ----------------------------------------------------
 
     public static ApoInstallInfo GetInfo(string? deviceId)
     {
-        bool registered = false;
-        using (var key = Registry.LocalMachine.OpenSubKey($@"SOFTWARE\Classes\CLSID\{Clsid}\InprocServer32"))
-        {
-            if (key?.GetValue(null) is string path && File.Exists(path)) registered = true;
-        }
-        if (deviceId == null) return new ApoInstallInfo(registered, false, false);
+        string? path = RegisteredDllPath();
+        bool registered = !string.IsNullOrEmpty(path) && File.Exists(path);
+        bool outdated = registered && ApoDllCheck.IsOutdated(path!, InstalledDllPath, BundledDllPath);
+        if (deviceId == null || !TryGetEndpointKey(deviceId, out var endpoint))
+            return new ApoInstallInfo(registered, false, false) { Outdated = outdated };
 
-        using var fx = Registry.LocalMachine.OpenSubKey($@"{CaptureRoot}\{EndpointKey(deviceId)}\FxProperties");
-        bool attached = ReadList(fx, CompositeMfxKey).Contains(Clsid, StringComparer.OrdinalIgnoreCase);
-        bool disabled = fx?.GetValue(DisableSysFxKey) is int v && v == 1;
-        return new ApoInstallInfo(registered, attached, disabled);
+        using var fx = Registry.LocalMachine.OpenSubKey($@"{CaptureRoot}\{endpoint}\FxProperties");
+        bool attached = EndpointEffects.ReadList(fx, EndpointEffects.CompositeMfxKey).Contains(Clsid, StringComparer.OrdinalIgnoreCase);
+        bool disabled = fx?.GetValue(EndpointEffects.DisableSysFxKey) is int v && v == 1;
+        return new ApoInstallInfo(registered, attached, disabled) { Outdated = outdated };
+    }
+
+    /// <summary>The DLL path registered for MicPad's CLSID; null when the CLSID has no InprocServer32 key.</summary>
+    public static string? RegisteredDllPath()
+    {
+        using var key = Registry.LocalMachine.OpenSubKey(InprocServerKey);
+        if (key == null) return null;
+        return key.GetValue(null) as string ?? "";
     }
 
     /// <summary>
@@ -107,7 +240,8 @@ public static class ApoInstaller
     {
         try
         {
-            using var props = Registry.LocalMachine.OpenSubKey($@"{CaptureRoot}\{EndpointKey(deviceId)}\Properties");
+            if (!TryGetEndpointKey(deviceId, out var endpoint)) return false;
+            using var props = Registry.LocalMachine.OpenSubKey($@"{CaptureRoot}\{endpoint}\Properties");
             return props?.GetValue("{24dbb0fc-9311-4b3d-9cf0-18ff155639d4},1") is byte[] { Length: >= 10 } v &&
                    v[0] == 0x0B && (v[8] != 0 || v[9] != 0);
         }
@@ -117,72 +251,118 @@ public static class ApoInstaller
         }
     }
 
+    // ---- Install / update / uninstall (admin) ------------------------------------------
+
     public static void Install(string deviceId)
     {
         if (Environment.OSVersion.Version.Build < 22000)
             throw new PlatformNotSupportedException("O MicPad precisa do Windows 11 (efeitos de áudio compostos).");
 
-        string source = Path.Combine(AppContext.BaseDirectory, "MicPadApo.dll");
-        if (!File.Exists(source)) throw new FileNotFoundException("MicPadApo.dll não está ao lado do MicPad.exe.", source);
         string endpoint = EndpointKey(deviceId);
+        string source = BundledDllPath;
+        if (!File.Exists(source))
+            throw new FileNotFoundException($"A DLL do efeito não está em {source}. Reinstale o MicPad.", source);
         using (var ep = Registry.LocalMachine.OpenSubKey($@"{CaptureRoot}\{endpoint}"))
         {
             if (ep == null) throw new InvalidOperationException($"Microfone {endpoint} não encontrado.");
         }
 
+        TrySecureDataDirs(unsafeIsFatal: true);
         Log($"Instalando no microfone {endpoint}");
         WithAudioServiceStopped(() =>
         {
             Directory.CreateDirectory(InstallDir);
-            File.Copy(source, InstalledDllPath, overwrite: true);
-            Log($"Copiado para {InstalledDllPath}");
-            PrepareApoLogDir();
+            ReplaceDll(source, InstalledDllPath);
+            TrimApoLog();
             RunRegsvr32(InstalledDllPath, register: true);
             AttachToEndpoint(endpoint);
         });
 
         using var state = Registry.LocalMachine.CreateSubKey(StateRoot);
-        var endpoints = ReadList(state, "Endpoints");
+        var endpoints = EndpointEffects.ReadList(state, "Endpoints");
         if (!endpoints.Contains(endpoint, StringComparer.OrdinalIgnoreCase)) endpoints.Add(endpoint);
         state.SetValue("Endpoints", endpoints.ToArray(), RegistryValueKind.MultiString);
-        state.SetValue("DllPath", InstalledDllPath);
+        // Older versions wrote "DllPath" and never read it; InprocServer32 is the source of truth.
+        state.DeleteValue("DllPath", throwOnMissingValue: false);
         Log("Instalação concluída");
+    }
+
+    /// <summary>
+    /// Replaces the registered DLL with the one that ships with the app, without touching any
+    /// microphone's FxProperties. Does nothing (and keeps the audio running) when the effect is
+    /// not registered or the registered DLL already is that one. True when the DLL was replaced.
+    /// </summary>
+    public static bool Update()
+    {
+        TrySecureDataDirs(unsafeIsFatal: true);
+        string? registered = RegisteredDllPath();
+        if (registered == null)
+        {
+            Log("Atualização: o efeito não está instalado; nada a fazer");
+            return false;
+        }
+        string source = BundledDllPath;
+        if (!File.Exists(source))
+            throw new FileNotFoundException($"A DLL do efeito não está em {source}. Reinstale o MicPad.", source);
+        if (ApoDllCheck.SamePath(registered, InstalledDllPath) && File.Exists(InstalledDllPath) &&
+            ApoDllCheck.SameContent(InstalledDllPath, source))
+        {
+            Log("Atualização: o efeito instalado já é o desta versão; nada a fazer");
+            return false;
+        }
+
+        Log($"Atualizando o efeito (registrado: {(registered.Length > 0 ? registered : "(vazio)")})");
+        WithAudioServiceStopped(() =>
+        {
+            Directory.CreateDirectory(InstallDir);
+            ReplaceDll(source, InstalledDllPath);
+            TrimApoLog();
+            RunRegsvr32(InstalledDllPath, register: true);
+        });
+        Log("Atualização concluída");
+        return true;
     }
 
     public static void Uninstall()
     {
+        TrySecureDataDirs();
         Log("Desinstalando");
+
+        var endpoints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var state = Registry.LocalMachine.OpenSubKey(StateRoot))
+        {
+            foreach (var e in EndpointEffects.ReadList(state, "Endpoints")) endpoints.Add(e);
+        }
+        // Also catch endpoints that were edited by hand or by an older install.
+        using (var capture = Registry.LocalMachine.OpenSubKey(CaptureRoot))
+        {
+            foreach (var name in capture?.GetSubKeyNames() ?? Array.Empty<string>())
+            {
+                using var fx = capture!.OpenSubKey($@"{name}\FxProperties");
+                if (EndpointEffects.HasMicPad(fx)) endpoints.Add(name);
+            }
+        }
+
+        bool stateExists;
+        using (var state = Registry.LocalMachine.OpenSubKey(StateRoot)) stateExists = state != null;
+        if (endpoints.Count == 0 && !stateExists && RegisteredDllPath() == null && !File.Exists(InstalledDllPath))
+        {
+            Log("O efeito não está instalado; nada a remover");
+            return;
+        }
+
         WithAudioServiceStopped(() =>
         {
-            var endpoints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using (var state = Registry.LocalMachine.OpenSubKey(StateRoot))
+            foreach (var endpoint in endpoints)
             {
-                foreach (var e in ReadList(state, "Endpoints")) endpoints.Add(e);
+                if (TryGetEndpointKey(endpoint, out var key)) DetachFromEndpoint(key);
+                else Log($"Ignorado o microfone com nome inválido: {endpoint}");
             }
-            // Also catch endpoints that were edited by hand or by an older install.
-            using (var capture = Registry.LocalMachine.OpenSubKey(CaptureRoot))
-            {
-                foreach (var name in capture?.GetSubKeyNames() ?? Array.Empty<string>())
-                {
-                    using var fx = capture!.OpenSubKey($@"{name}\FxProperties");
-                    if (new[] { CompositeSfxKey, CompositeMfxKey, CompositeEfxKey }
-                        .Any(k => ReadList(fx, k).Contains(Clsid, StringComparer.OrdinalIgnoreCase))) endpoints.Add(name);
-                }
-            }
-            foreach (var endpoint in endpoints) DetachFromEndpoint(endpoint);
 
             if (File.Exists(InstalledDllPath))
             {
                 RunRegsvr32(InstalledDllPath, register: false);
-                try
-                {
-                    File.Delete(InstalledDllPath);
-                    if (!Directory.EnumerateFileSystemEntries(InstallDir).Any()) Directory.Delete(InstallDir);
-                }
-                catch (Exception ex)
-                {
-                    Log($"Não foi possível apagar a DLL agora: {ex.Message}");
-                }
+                DeleteDll(InstalledDllPath);
             }
         });
         Registry.LocalMachine.DeleteSubKeyTree(StateRoot, throwOnMissingSubKey: false);
@@ -194,48 +374,8 @@ public static class ApoInstaller
     private static void AttachToEndpoint(string endpoint)
     {
         using var fx = OpenFx(endpoint) ?? CreateKeyWithRestorePrivilege($@"{CaptureRoot}\{endpoint}\FxProperties");
-
-        using (var backup = Registry.LocalMachine.CreateSubKey($@"{StateRoot}\Backup\{endpoint}"))
-        {
-            // Each value is saved the first time MicPad touches it (older versions saved
-            // fewer values; those originals are kept).
-            foreach (var name in new[] { CompositeSfxKey, SfxModesKey, DisableSysFxKey, CompositeMfxKey, MfxModesKey })
-            {
-                if (backup.GetValue(name) == null)
-                {
-                    SaveValue(fx, backup, name);
-                    Log($"Backup de {name}");
-                }
-            }
-            backup.SetValue("Saved", 1, RegistryValueKind.DWord);
-        }
-
-        // Older versions installed MicPad as a stream effect: take it out of there.
-        RemoveFromStreamEffects(fx, endpoint);
-
-        var effects = ReadList(fx, CompositeMfxKey);
-        if (effects.Count == 0 && fx.GetValue(LegacyMfxKey) is string legacy && legacy.Length > 0)
-            effects.Add(legacy); // keep the driver's own mode effect running
-        if (!effects.Contains(Clsid, StringComparer.OrdinalIgnoreCase)) effects.Add(Clsid);
-        fx.SetValue(CompositeMfxKey, effects.ToArray(), RegistryValueKind.MultiString);
-        Log($"Efeitos de modo: {string.Join(", ", effects)}");
-
-        // The mode effects run for the processing modes listed here. Keep the driver's list
-        // when there is one (it describes what its own effects support); otherwise declare
-        // the default mode, which is what apps use unless they ask for something else.
-        var modes = ReadList(fx, MfxModesKey);
-        if (!modes.Contains(ModeDefault, StringComparer.OrdinalIgnoreCase))
-        {
-            modes.Insert(0, ModeDefault);
-            fx.SetValue(MfxModesKey, modes.ToArray(), RegistryValueKind.MultiString);
-        }
-        Log($"Modos: {string.Join(", ", modes)}");
-
-        if (fx.GetValue(DisableSysFxKey) is int disabled && disabled == 1)
-        {
-            fx.SetValue(DisableSysFxKey, 0, RegistryValueKind.DWord);
-            Log("Efeitos de áudio do microfone reativados");
-        }
+        using var backup = Registry.LocalMachine.CreateSubKey($@"{StateRoot}\Backup\{endpoint}");
+        EndpointEffects.Attach(fx, backup, Log);
     }
 
     private static void DetachFromEndpoint(string endpoint)
@@ -243,49 +383,8 @@ public static class ApoInstaller
         using var fx = OpenFx(endpoint);
         if (fx == null) return;
         using var backup = Registry.LocalMachine.OpenSubKey($@"{StateRoot}\Backup\{endpoint}");
-
-        RemoveFromStreamEffects(fx, endpoint);
-        var effects = RemoveFromList(fx, backup, CompositeMfxKey, MfxModesKey);
-        RemoveFromList(fx, backup, CompositeEfxKey, null);
-
-        if (backup?.GetValue(DisableSysFxKey) is int wasDisabled && wasDisabled == 1)
-            fx.SetValue(DisableSysFxKey, 1, RegistryValueKind.DWord);
+        var effects = EndpointEffects.Detach(fx, backup, Log);
         Log($"Removido de {endpoint}; efeitos de modo restantes: {string.Join(", ", effects)}");
-    }
-
-    private static void RemoveFromStreamEffects(RegistryKey fx, string endpoint)
-    {
-        if (!ReadList(fx, CompositeSfxKey).Contains(Clsid, StringComparer.OrdinalIgnoreCase)) return;
-        using var backup = Registry.LocalMachine.OpenSubKey($@"{StateRoot}\Backup\{endpoint}");
-        var rest = RemoveFromList(fx, backup, CompositeSfxKey, SfxModesKey);
-        Log($"Tirado dos efeitos de stream; restantes: {string.Join(", ", rest)}");
-    }
-
-    /// <summary>
-    /// Removes MicPad from an effect list. The list's mode key is rolled back only when the
-    /// remaining effects are exactly the ones that were there before MicPad (e.g. Soundpad's
-    /// or the driver's), so nobody else's setup breaks.
-    /// </summary>
-    private static List<string> RemoveFromList(RegistryKey fx, RegistryKey? backup, string listKey, string? modesKey)
-    {
-        var all = ReadList(fx, listKey);
-        var effects = all.Where(c => !c.Equals(Clsid, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (effects.Count == all.Count) return effects;
-
-        bool listWasAbsent = backup == null || backup.GetValue(listKey) == null || IsAbsent(backup, listKey);
-        if (effects.Count == 0 && listWasAbsent)
-            fx.DeleteValue(listKey, throwOnMissingValue: false);
-        else
-            fx.SetValue(listKey, effects.ToArray(), RegistryValueKind.MultiString);
-
-        if (backup != null && modesKey != null && backup.GetValue(modesKey) != null)
-        {
-            var before = ReadList(backup, listKey);
-            bool sameAsBefore = before.Count == effects.Count &&
-                                before.All(b => effects.Contains(b, StringComparer.OrdinalIgnoreCase));
-            if (sameAsBefore) RestoreValue(fx, backup, modesKey);
-        }
-        return effects;
     }
 
     // Administrators may read and set values under MMDevices but not create subkeys
@@ -310,6 +409,18 @@ public static class ApoInstaller
         return RegistryKey.FromHandle(handle);
     }
 
+    private static void TryEnablePrivilege(string name)
+    {
+        try
+        {
+            EnablePrivilege(name);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"{name}: {ex.Message}");
+        }
+    }
+
     private static void EnablePrivilege(string name)
     {
         if (!OpenProcessToken(Process.GetCurrentProcess().Handle, TokenAdjustPrivileges | TokenQuery, out var token))
@@ -331,6 +442,7 @@ public static class ApoInstaller
     private const int TokenAdjustPrivileges = 0x20;
     private const int TokenQuery = 0x8;
     private const int SePrivilegeEnabled = 0x2;
+    private const int MoveFileDelayUntilReboot = 0x4;
 
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
     private struct TokenPrivileges
@@ -357,34 +469,87 @@ public static class ApoInstaller
     [DllImport("kernel32.dll")]
     private static extern bool CloseHandle(IntPtr handle);
 
-    private static void SaveValue(RegistryKey from, RegistryKey to, string name)
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool MoveFileExW(string existing, string? newName, int flags);
+
+    // ---- Files -----------------------------------------------------------------------
+
+    /// <summary>
+    /// Puts <paramref name="source"/> in place of <paramref name="target"/>: copies it next to the
+    /// target and swaps it in, retrying for a few seconds while the old DLL is still held
+    /// (audiodg takes a moment to let go after the service stops).
+    /// </summary>
+    private static void ReplaceDll(string source, string target)
     {
-        object? value = from.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
-        if (value == null)
+        if (ApoDllCheck.SamePath(source, target))
+            throw new InvalidOperationException(
+                $"A DLL do efeito que acompanha o app ({source}) é a própria DLL registrada: não há de onde copiar. Reinstale o MicPad.");
+
+        string temp = target + ".new";
+        try
         {
-            to.SetValue(name, AbsentMarker, RegistryValueKind.String);
+            File.Copy(source, temp, overwrite: true);
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    File.Move(temp, target, overwrite: true);
+                    break;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (attempt >= 10)
+                        throw new IOException(
+                            $"Não consegui substituir {target}: o arquivo continua em uso. " +
+                            "Feche os programas que usam o microfone ou reinicie o PC e tente de novo.", ex);
+                    Log($"A DLL do efeito ainda está em uso; tentando de novo ({attempt})");
+                    Thread.Sleep(500);
+                }
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(temp)) File.Delete(temp);
+            }
+            catch
+            {
+                // Only a leftover copy; the next install overwrites it.
+            }
+        }
+        Log($"Copiado para {target}");
+    }
+
+    /// <summary>
+    /// Deletes the DLL, or schedules it for the next restart when it is still in use. The folder
+    /// goes only when it is empty (the app may be installed in it), and never recursively.
+    /// </summary>
+    private static void DeleteDll(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (MoveFileExW(path, null, MoveFileDelayUntilReboot))
+                Log($"Não foi possível apagar a DLL agora ({ex.Message}); ela será apagada no próximo reinício");
+            else
+                Log($"Não foi possível apagar a DLL agora ({ex.Message}) nem agendar para o reinício (erro {Marshal.GetLastWin32Error()})");
             return;
         }
-        to.SetValue(name, value, from.GetValueKind(name));
-    }
-
-    private static bool IsAbsent(RegistryKey backup, string name) => backup.GetValue(name) as string == AbsentMarker;
-
-    private static void RestoreValue(RegistryKey to, RegistryKey backup, string name)
-    {
-        object? value = backup.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
-        if (value == null) return;
-        if (value as string == AbsentMarker) to.DeleteValue(name, throwOnMissingValue: false);
-        else to.SetValue(name, value, backup.GetValueKind(name));
-    }
-
-    private static List<string> ReadList(RegistryKey? key, string name) =>
-        key?.GetValue(name) switch
+        try
         {
-            string[] list => list.Where(s => !string.IsNullOrWhiteSpace(s)).ToList(),
-            string single when single.Length > 0 && single != AbsentMarker => new List<string> { single },
-            _ => new List<string>(),
-        };
+            string? dir = Path.GetDirectoryName(path);
+            if (dir != null && Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
+                Directory.Delete(dir, recursive: false);
+        }
+        catch (Exception ex)
+        {
+            Log($"Não foi possível apagar a pasta {InstallDir}: {ex.Message}");
+        }
+    }
 
     // ---- System helpers --------------------------------------------------------------
 
@@ -397,13 +562,27 @@ public static class ApoInstaller
             CreateNoWindow = true,
         };
         using var p = Process.Start(psi)!;
-        p.WaitForExit(30_000);
+        if (!p.WaitForExit(30_000))
+        {
+            try
+            {
+                p.Kill(entireProcessTree: true);
+            }
+            catch (Exception ex)
+            {
+                Log($"Não consegui encerrar o regsvr32: {ex.Message}");
+            }
+            throw new System.TimeoutException($"regsvr32 {(register ? "" : "/u ")}não terminou em 30 s.");
+        }
         if (p.ExitCode != 0)
             throw new InvalidOperationException($"regsvr32 {(register ? "" : "/u ")}falhou (código {p.ExitCode}).");
         Log($"regsvr32 {(register ? "registrou" : "removeu")} {path}");
     }
 
-    /// <summary>Stops Windows Audio (audiodg.exe exits and unloads APOs), runs the action, restarts it.</summary>
+    /// <summary>
+    /// Stops Windows Audio (audiodg.exe exits and unloads APOs), runs the action, restarts it.
+    /// The restart always runs, whatever failed before it; the first error is the one thrown.
+    /// </summary>
     private static void WithAudioServiceStopped(Action action)
     {
         using var audio = new ServiceController("Audiosrv");
@@ -411,45 +590,109 @@ public static class ApoInstaller
             .Where(s => s.Status == ServiceControllerStatus.Running)
             .Select(s => s.ServiceName)
             .ToList();
-        if (audio.Status != ServiceControllerStatus.Stopped)
-        {
-            Log("Parando o serviço de áudio do Windows");
-            audio.Stop();
-            audio.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
-        }
+
+        ExceptionDispatchInfo? failure = null;
         try
         {
+            audio.Refresh();
+            if (audio.Status != ServiceControllerStatus.Stopped)
+            {
+                Log("Parando o serviço de áudio do Windows");
+                audio.Stop();
+                audio.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
+            }
             action();
         }
-        finally
+        catch (Exception ex)
         {
-            Log("Iniciando o serviço de áudio do Windows");
-            audio.Refresh();
-            if (audio.Status != ServiceControllerStatus.Running)
-            {
-                audio.Start();
-                audio.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(30));
-            }
-            foreach (var name in dependents)
-            {
-                try
-                {
-                    using var dep = new ServiceController(name);
-                    if (dep.Status == ServiceControllerStatus.Stopped) dep.Start();
-                }
-                catch (Exception ex)
-                {
-                    Log($"Não foi possível reiniciar {name}: {ex.Message}");
-                }
-            }
+            failure = ExceptionDispatchInfo.Capture(ex);
+            Log($"Erro com o áudio parado: {ex.Message}");
         }
+
+        Exception? restartError = StartAudioService(audio, dependents);
+        failure?.Throw();
+        if (restartError != null)
+            throw new InvalidOperationException(
+                "O serviço de áudio do Windows não voltou a funcionar. Reinicie o PC para o som voltar.", restartError);
     }
 
+    /// <summary>Starts Audiosrv and the services that were running on it. Never throws; returns the error.</summary>
+    private static Exception? StartAudioService(ServiceController audio, List<string> dependents)
+    {
+        Exception? error = null;
+        Log("Iniciando o serviço de áudio do Windows");
+        try
+        {
+            audio.Refresh();
+            if (audio.Status == ServiceControllerStatus.StopPending)
+            {
+                Log("O serviço de áudio ainda está parando; esperando");
+                try
+                {
+                    audio.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(60));
+                }
+                catch (System.ServiceProcess.TimeoutException)
+                {
+                    Log("O serviço de áudio não terminou de parar em 60 s; tentando iniciar mesmo assim");
+                }
+                audio.Refresh();
+            }
+            if (audio.Status != ServiceControllerStatus.Running)
+            {
+                for (int attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        audio.Refresh();
+                        if (audio.Status is ServiceControllerStatus.Stopped or ServiceControllerStatus.StopPending)
+                            audio.Start();
+                        break;
+                    }
+                    catch (InvalidOperationException ex) when (attempt < 3)
+                    {
+                        Log($"Não consegui iniciar o serviço de áudio ({ex.Message}); tentando de novo");
+                        Thread.Sleep(2000);
+                    }
+                }
+                audio.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(30));
+            }
+            Log("Serviço de áudio do Windows em execução");
+        }
+        catch (Exception ex)
+        {
+            error = ex;
+            Log($"ERRO: o serviço de áudio do Windows não iniciou: {ex.Message}");
+        }
+
+        foreach (var name in dependents)
+        {
+            try
+            {
+                using var dep = new ServiceController(name);
+                if (dep.Status == ServiceControllerStatus.Stopped) dep.Start();
+            }
+            catch (Exception ex)
+            {
+                Log($"Não foi possível reiniciar {name}: {ex.Message}");
+            }
+        }
+        return error;
+    }
+
+    /// <summary>
+    /// Appends to install.log (moved to install.old.log past 1 MB). Writes only into the folder
+    /// <see cref="SecureDataDirs"/> prepared: it never creates it and never writes through a link.
+    /// </summary>
     public static void Log(string message)
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
+            if (_logDisabled || !Directory.Exists(DataDir) || IsReparsePoint(DataDir)) return;
+            if (File.Exists(LogPath))
+            {
+                if (SecureFolders.IsLink(LogPath)) return; // reparse point or extra hard link
+                if (new FileInfo(LogPath).Length > MaxLogBytes) File.Move(LogPath, OldLogPath, overwrite: true);
+            }
             File.AppendAllText(LogPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}");
         }
         catch
@@ -457,4 +700,6 @@ public static class ApoInstaller
             // Logging must never break installation.
         }
     }
+
+    private static bool IsReparsePoint(string path) => (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
 }

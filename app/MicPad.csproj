@@ -16,6 +16,7 @@
     <ApplicationIcon>MicPad.ico</ApplicationIcon>
     <Version>1.0.0</Version>
     <SatelliteResourceLanguages>pt-BR</SatelliteResourceLanguages>
+    <PublishReadyToRun>true</PublishReadyToRun>
   </PropertyGroup>
 
   <ItemGroup>
@@ -28,9 +29,9 @@
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="8.0.1" />
   </ItemGroup>
 
-  <!-- The APO is built by apo\build.ps1 and shipped next to MicPad.exe. -->
+  <!-- The APO is built by apo\build.ps1 and shipped in apo\ next to MicPad.exe. -->
   <ItemGroup Condition="Exists('..\build\apo\MicPadApo.dll')">
-    <None Include="..\build\apo\MicPadApo.dll" Link="MicPadApo.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="..\build\apo\MicPadApo.dll" Link="apo\MicPadApo.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

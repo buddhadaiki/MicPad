@@ -22,8 +22,15 @@ internal sealed class RawMicCapture : IDisposable
         _onFrames = onFrames;
     }
 
+    private volatile bool _delivered;
+
     public bool IsRaw { get; private set; }
     public string? Error { get; private set; }
+
+    /// <summary>True once the device delivered audio (the capture worked before any failure).</summary>
+    public bool Delivered => _delivered;
+
+    /// <summary>Raised on the capture thread when it stops because of an error (<see cref="Error"/> is set first).</summary>
     public event Action? Failed;
 
     public void Start()
@@ -101,6 +108,7 @@ internal sealed class RawMicCapture : IDisposable
                     bool silent = (flags & BufferFlagsSilent) != 0;
                     converter.Convert(data, (int)frames, silent, _onFrames);
                     capture.ReleaseBuffer(frames);
+                    if (!_delivered && frames > 0) _delivered = true;
                 }
             }
             client.Stop();

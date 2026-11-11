@@ -1,7 +1,13 @@
+using System.Runtime.CompilerServices;
+
+// The tests drive the ring writer, the monitor reader and the downmix directly.
+[assembly: InternalsVisibleTo("MicPad.Tests")]
+
 namespace MicPad.Audio;
 
 /// <summary>
 /// Mirror of apo/micpad_shared.h. Offsets are in bytes from the start of the section.
+/// Only the fields the app uses are named here; the layout itself is the one in the header.
 /// </summary>
 internal static class SharedMemoryLayout
 {
@@ -25,17 +31,17 @@ internal static class SharedMemoryLayout
     public const int OffWriteFrame = 24;
     public const int OffAppHeartbeat = 32;
     public const int OffAppProcessId = 40;
-    public const int OffMicGain = 48;
+    // 48: reserved (was micGain). The app must never write it.
     public const int OffSlots = 96;
     public const int SlotSize = 64;
 
-    // Slot
+    // Slot. Written only by the APO; the app just reads. State: 0 = free, 1 = in use,
+    // 2 = busy (an APO instance is claiming or releasing it right now, transient). Every
+    // transition out of 1 goes through a compare-exchange to 2. Offset 48 (formerly reserved)
+    // holds the owner token of the APO instance using the slot, so an instance only frees its
+    // own slot. Only state == 1 counts as a listener; 2 is skipped like a free slot.
     public const int SlotState = 0;
-    public const int SlotSampleRate = 4;
-    public const int SlotChannels = 8;
     public const int SlotHeartbeat = 16;
-    public const int SlotUnderruns = 40;
-    public const int SlotMixing = 44;
 
     /// <summary>A slot counts as a live listener if it was processed this recently.</summary>
     public const long SlotAliveMs = 1500;

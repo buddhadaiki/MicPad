@@ -27,16 +27,96 @@ public partial class MainWindow : Window
         _vm = new MainViewModel();
         DataContext = _vm;
         PreviewKeyDown += OnPreviewKeyDown;
-        Closing += (_, _) => _vm.Dispose();
+        // A press anywhere starts from a clean slate; a release ends any drag that never began.
+        PreviewMouseLeftButtonDown += (_, _) => _dragCandidate = null;
+        PreviewMouseLeftButtonUp += (_, _) => _dragCandidate = null;
+        StateChanged += (_, _) => _vm.SetMinimized(WindowState == WindowState.Minimized);
+        _vm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(MainViewModel.Busy)) OnBusyChanged();
+        };
+        Closing += OnClosing;
+        Closed += (_, _) => _vm.Dispose();
+    }
+
+    /// <summary>Saves the library now. Used when Windows logs off and when the app exits.</summary>
+    internal string? SaveLibrary() => _vm.Flush();
+
+    private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        bool sessionEnding = App.SessionIsEnding;
+        if (_vm.IsImporting && !sessionEnding)
+        {
+            var answer = MessageBox.Show(this,
+                "O MicPad ainda está copiando sons para a biblioteca. Se fechar agora, os que faltam não entram.\n\n" +
+                "Fechar mesmo assim?",
+                "MicPad", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
+            if (answer != MessageBoxResult.Yes)
+            {
+                e.Cancel = true; // Keep copying.
+                return;
+            }
+        }
+        // The toast would never be seen with the window closing: report a failed save in a box.
+        if (_vm.Flush() is { } error && !sessionEnding)
+            MessageBox.Show(this, $"Não consegui salvar a biblioteca: {error}", "MicPad",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+    }
+
+    private IInputElement? _focusBeforeBusy;
+
+    private void OnBusyChanged()
+    {
+        // While the audio service restarts nothing behind the overlay may be triggered by the
+        // keyboard: focus moves to the overlay (keys are swallowed in OnPreviewKeyDown).
+        if (_vm.Busy)
+        {
+            _focusBeforeBusy = Keyboard.FocusedElement;
+            // After the overlay's Visibility binding has updated (collapsed elements take no focus).
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_vm.Busy) BusyOverlay.Focus();
+            }, System.Windows.Threading.DispatcherPriority.Input);
+        }
+        else
+        {
+            if (Keyboard.FocusedElement == BusyOverlay)
+            {
+                if (_focusBeforeBusy is UIElement { IsVisible: true, IsEnabled: true } previous) previous.Focus();
+                else Keyboard.ClearFocus();
+            }
+            _focusBeforeBusy = null;
+        }
     }
 
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Escape && Keyboard.FocusedElement is not TextBox)
+        if (_vm.Busy)
+        {
+            // Alt+F4 and other system keys still work; everything else stays behind the overlay.
+            if (e.Key != Key.System) e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.Escape && Keyboard.FocusedElement is not TextBox &&
+            FindAncestor<ComboBox>(e.OriginalSource as DependencyObject) is not { IsDropDownOpen: true })
         {
             _vm.StopAll();
             e.Handled = true;
         }
+    }
+
+    private static T? FindAncestor<T>(DependencyObject? node) where T : DependencyObject
+    {
+        while (node != null)
+        {
+            if (node is T found) return found;
+            // The open combo list lives in a Popup, a separate visual tree: its root element's
+            // logical parent is the Popup, which sits inside the ComboBox template.
+            node = node is FrameworkElement { Parent: System.Windows.Controls.Primitives.Popup popup } ? popup
+                : node is System.Windows.Media.Visual ? System.Windows.Media.VisualTreeHelper.GetParent(node)
+                : LogicalTreeHelper.GetParent(node);
+        }
+        return null;
     }
 
     // ---- Top bar -------------------------------------------------------------------
@@ -45,6 +125,13 @@ public partial class MainWindow : Window
     {
         if (_vm.Busy) return;
         await _vm.InstallAsync();
+    }
+
+    // The status bar button: "Instalar no microfone", "Corrigir" or "Atualizar efeito".
+    private async void InstallButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_vm.Busy) return;
+        await _vm.RunInstallButtonAsync();
     }
 
     private async void Uninstall_Click(object sender, RoutedEventArgs e)
@@ -66,17 +153,6 @@ public partial class MainWindow : Window
         menu.PlacementTarget = MoreButton;
         menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
         menu.IsOpen = true;
-    }
-
-    private void MicCombo_DropDownOpened(object sender, EventArgs e)
-    {
-        // Pick up microphones plugged in after the app started.
-        var current = _vm.SelectedMic;
-        var before = _vm.MicDevices.Select(d => d.Id).ToList();
-        using var enumerator = new NAudio.CoreAudioApi.MMDeviceEnumerator();
-        var now = enumerator.EnumerateAudioEndPoints(NAudio.CoreAudioApi.DataFlow.Capture, NAudio.CoreAudioApi.DeviceState.Active)
-            .Select(d => d.ID).ToList();
-        if (!before.SequenceEqual(now)) _vm.ReloadMicDevices();
     }
 
     private void AddSounds_Click(object sender, RoutedEventArgs e)
@@ -147,7 +223,9 @@ public partial class MainWindow : Window
 
     private void Folder_MouseMove(object sender, MouseEventArgs e)
     {
-        if (e.LeftButton != MouseButtonState.Pressed || _dragCandidate is not FolderViewModel folder || !PastDragThreshold(e)) return;
+        // The candidate must be the item under the pointer: the press may have started elsewhere.
+        if (e.LeftButton != MouseButtonState.Pressed || _dragCandidate is not FolderViewModel folder ||
+            (sender as FrameworkElement)?.DataContext != folder || !PastDragThreshold(e)) return;
         _dragCandidate = null;
         DragDrop.DoDragDrop((DependencyObject)sender, new DataObject(FolderFormat, folder), DragDropEffects.Move);
     }
@@ -200,21 +278,14 @@ public partial class MainWindow : Window
 
     private void Tile_MouseMove(object sender, MouseEventArgs e)
     {
-        if (e.LeftButton != MouseButtonState.Pressed || _dragCandidate is not SoundViewModel sound || !PastDragThreshold(e)) return;
+        if (e.LeftButton != MouseButtonState.Pressed || _dragCandidate is not SoundViewModel sound ||
+            (sender as FrameworkElement)?.DataContext != sound || !PastDragThreshold(e)) return;
         _dragCandidate = null;
         _suppressClick = true;
         ((UIElement)sender).ReleaseMouseCapture();
         DragDrop.DoDragDrop((DependencyObject)sender, new DataObject(SoundFormat, sound), DragDropEffects.Move);
         // The button never saw its MouseUp; make sure the next real click is not swallowed.
         Dispatcher.BeginInvoke(() => _suppressClick = false, System.Windows.Threading.DispatcherPriority.Input);
-    }
-
-    private void Tile_DragOver(object sender, DragEventArgs e)
-    {
-        e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy
-            : e.Data.GetDataPresent(SoundFormat) ? DragDropEffects.Move
-            : DragDropEffects.None;
-        e.Handled = true;
     }
 
     private void Tile_Drop(object sender, DragEventArgs e)
@@ -232,6 +303,7 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Drag feedback for the sound area and for each tile in it.</summary>
     private void SoundArea_DragOver(object sender, DragEventArgs e)
     {
         e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy
@@ -267,8 +339,24 @@ public partial class MainWindow : Window
     {
         if (sender is not FrameworkElement tile || tile.DataContext is not SoundViewModel sound) return;
         e.Handled = true;
+        ShowTileMenu(tile, sound, fromKeyboard: false);
+    }
 
+    /// <summary>Menu key and Shift+F10 open the same menu as the right click.</summary>
+    private void Tile_KeyDown(object sender, KeyEventArgs e)
+    {
+        bool menuKey = e.Key == Key.Apps ||
+                       (e.Key == Key.System && e.SystemKey == Key.F10 && Keyboard.Modifiers.HasFlag(ModifierKeys.Shift));
+        if (!menuKey || sender is not FrameworkElement tile || tile.DataContext is not SoundViewModel sound) return;
+        e.Handled = true;
+        ShowTileMenu(tile, sound, fromKeyboard: true);
+    }
+
+    private void ShowTileMenu(FrameworkElement tile, SoundViewModel sound, bool fromKeyboard)
+    {
         var menu = new System.Windows.Controls.ContextMenu { PlacementTarget = tile };
+        // From the keyboard there is no pointer position: open under the tile instead.
+        if (fromKeyboard) menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
         menu.Items.Add(MenuEntry("Renomear", () =>
         {
             string? name = InputDialog.Ask(this, "Renomear som", "Novo nome", sound.Name);

@@ -41,20 +41,30 @@ function Get-LocalSdk {
 
 $sdkSetup = ''
 $installedShared = "${env:ProgramFiles(x86)}\Windows Kits\10\Include\10.0.26100.0\shared\winapifamily.h"
-if (-not (Test-Path $installedShared)) {
+$sdk = $null
+if ($env:MICPAD_WINSDK) {
+    # An already downloaded SDK folder with the .tools\winsdk layout (e.g. shared by a worktree).
+    $sdk = $env:MICPAD_WINSDK
+    foreach ($p in 'include\shared\winapifamily.h', 'include\um', 'include\ucrt', 'lib-um-x64', 'lib-ucrt-x64') {
+        if (-not (Test-Path (Join-Path $sdk $p))) { throw "MICPAD_WINSDK=$sdk is missing $p" }
+    }
+} elseif (-not (Test-Path $installedShared)) {
     $sdk = Get-LocalSdk
+}
+if ($sdk) {
     # !VAR! (delayed expansion) so the values set by vcvars64.bat are extended.
     $sdkSetup = "set `"INCLUDE=$sdk\include\ucrt;$sdk\include\um;$sdk\include\shared;!INCLUDE!`" && " +
                 "set `"LIB=$sdk\lib-ucrt-x64;$sdk\lib-um-x64;!LIB!`" && "
 }
 
 $src = $PSScriptRoot
-$common = '/nologo /std:c++17 /O2 /MT /EHsc /W4 /WX /permissive- /guard:cf /DUNICODE /D_UNICODE /Zi'
+$common = '/nologo /std:c++17 /O2 /MT /EHsc /W4 /WX /sdl /permissive- /guard:cf /DUNICODE /D_UNICODE /Zi'
 
+# /DEBUG:FULL makes the linker honour /PDB (without /DEBUG no PDB is written).
 $dllCmd = "cl $common /LD `"$src\MicPadApo.cpp`" /Fo`"$out\\`" /Fd`"$out\MicPadApo_cl.pdb`" " +
-          "/link /DEF:`"$src\MicPadApo.def`" /OUT:`"$out\MicPadApo.dll`" /PDB:`"$out\MicPadApo.pdb`" " +
+          "/link /DEF:`"$src\MicPadApo.def`" /OUT:`"$out\MicPadApo.dll`" /DEBUG:FULL /PDB:`"$out\MicPadApo.pdb`" " +
           "/IMPLIB:`"$out\MicPadApo.lib`" " +
-          "/guard:cf /DYNAMICBASE /NXCOMPAT /OPT:REF /OPT:ICF ole32.lib advapi32.lib"
+          "/guard:cf /CETCOMPAT /DYNAMICBASE /NXCOMPAT /OPT:REF /OPT:ICF ole32.lib advapi32.lib"
 $testCmd = "cl $common `"$src\test\ApoHarness.cpp`" /Fo`"$out\\`" /Fd`"$out\ApoHarness_cl.pdb`" " +
            "/link /OUT:`"$out\ApoHarness.exe`" ole32.lib"
 $e2eCmd = "cl $common `"$src\test\E2EHost.cpp`" /Fo`"$out\\`" /Fd`"$out\E2EHost_cl.pdb`" " +
