@@ -12,3 +12,6 @@ tools/out/
 
 # Estado do companheiro visual do brainstorming
 .superpowers/
+
+# Contexto local do Claude Code (fala desta máquina; não vai para o repositório)
+CLAUDE.md
