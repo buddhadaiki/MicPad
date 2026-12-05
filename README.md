@@ -4,207 +4,153 @@
 
 <h1 align="center">MicPad</h1>
 
-<p align="center">Soundboard para Windows 11 que toca sons direto no seu microfone, sem cabo virtual.</p>
+<p align="center">Toque sons no seu microfone durante chamadas, lives e jogos.</p>
+
+<p align="center">
+  <a href="https://github.com/buddhadaiki/MicPad/releases/latest"><b>⬇ Baixar o MicPad</b></a>
+</p>
 
 ![Janela do MicPad tocando um som](docs/screenshot.png)
 
-O MicPad soma os sons ao microfone que você já usa. Discord, OBS, Teams e jogos continuam com
-o mesmo microfone de sempre e recebem a sua voz com os sons, sem nenhum dispositivo virtual
-para configurar.
+O MicPad é uma mesa de sons para Windows. Você clica num som e quem está falando com você ouve
+esse som junto com a sua voz: no Discord, no WhatsApp, no Meet, no OBS, nos jogos.
 
-## Recursos
+O diferencial: ele **não usa microfone virtual**, como VB-Cable ou Voicemeeter. Você não precisa
+trocar o microfone em nenhum programa nem mexer em configurações de som. É o mesmo microfone de
+sempre, só que agora com os seus sons.
 
-- Toca no microfone de verdade: sem VB-Cable, sem microfone virtual
-- Volume separado para quem te ouve (**No mic**) e para você (**No fone**)
-- **Ouvir meu mic**: retorno da sua voz no fone
-- Pastas, arrastar e soltar arquivos ou pastas inteiras (mp3, wav, m4a, aac, flac, wma, mp4, aiff; ogg e opus ainda não)
-- Guarda uma cópia de cada som, então você pode apagar ou mover os originais
-- Mostra se o efeito está ativo e se algum programa está usando o microfone
+Para isso, o MicPad se instala no microfone como um **efeito** do Windows (o mesmo tipo de
+coisa que um driver usa para reduzir ruído). É por isso que algumas mensagens e botões falam em
+"efeito".
 
-## Como funciona
+## O que ele faz
 
-O MicPad instala um efeito de áudio do Windows (APO) no microfone escolhido. O Windows roda
-esse efeito dentro do próprio motor de áudio (`audiodg.exe`), e ele mistura os sons na sua voz
-antes de qualquer programa receber o áudio.
+- Toca sons direto no seu microfone, sem programas extras
+- Um volume para quem te ouve (**No mic**) e outro para você (**No fone**)
+- **Ouvir meu mic**: você escuta a própria voz no fone, se quiser
+- Organiza os sons em pastas; é só arrastar os arquivos (ou uma pasta inteira) para a janela
+- Aceita mp3, wav, m4a, aac, flac, wma, mp4 e aiff (ogg e opus ainda não)
+- Guarda uma cópia de cada som, então você pode apagar ou mover os arquivos originais
+- Mostra se está funcionando com uma bolinha colorida
 
-```
-MicPad.exe ──(memória compartilhada)──► efeito dentro do audiodg.exe
-                                             │ voz + sons
-microfone ───────────────────────────────────┴──► Discord, OBS, jogos…
-```
+## Do que precisa
 
-Com o MicPad fechado, o efeito deixa a voz passar sem alteração.
+- Windows 11
+- Permissão de administrador no computador (o Windows vai pedir na instalação)
 
-## Requisitos
+Não precisa instalar mais nada antes.
 
-- Windows 11 (x64)
-- Permissão de administrador na instalação e para instalar o efeito no microfone
+## Como instalar
 
-O .NET já vem dentro do instalador; não precisa instalar nada antes.
+1. Baixe o arquivo **MicPad-Setup** na [página de downloads](https://github.com/buddhadaiki/MicPad/releases/latest).
+2. Abra o arquivo baixado.
+3. O Windows pode mostrar o aviso **"O Windows protegeu o computador"**. Isso acontece com
+   programas novos que ainda não são conhecidos pelo Windows. Clique em **Mais informações** e
+   depois em **Executar assim mesmo**.
+4. Quando o Windows perguntar se quer permitir alterações, clique em **Sim**.
+5. Siga o instalador até o fim. O MicPad aparece no Menu Iniciar.
 
-## Instalação
+## Primeiro uso
 
-Rode o `MicPad-Setup-<versão>.exe` e aceite o pedido de administrador. Ele instala o MicPad em
-`C:\Program Files\MicPad`, com atalho no Menu Iniciar (e, se você marcar, na Área de Trabalho).
-O instalador não é assinado digitalmente, então o Windows SmartScreen pode avisar
-("O Windows protegeu o computador"): clique em **Mais informações** > **Executar assim mesmo**.
-O `SHA256SUMS.txt` ao lado do instalador serve para conferir o arquivo.
+1. Abra o MicPad.
+2. No topo da janela, escolha o seu microfone.
+3. Clique em **Instalar no microfone** e clique em **Sim** quando o Windows pedir.
+   O som do computador some por alguns segundos e volta sozinho. Isso é normal.
+4. Arraste os seus arquivos de som para a janela.
 
-Ainda não há versão pronta para baixar; gere o instalador a partir do código (veja
-[Compilar](#compilar)):
+Pronto. Clique num som e ele toca no microfone.
 
-```powershell
-git clone https://github.com/buddhadaiki/MicPad.git
-cd MicPad
-.\build.ps1 -Installer
-.\install-app.ps1
-```
+## Usando
 
-O `install-app.ps1` roda o instalador mais novo de `release\` em modo silencioso e abre o
-MicPad no fim (`-Desktop` cria também o atalho na Área de Trabalho; `-NoLaunch` não abre o app).
+- **Clique num som** para tocar. Clique de novo para parar.
+- Tocar outro som para o anterior.
+- **Parar tudo** (ou a tecla **Esc**) para qualquer som.
+- **+ Nova pasta** cria uma pasta para organizar os sons.
+- **Botão direito num som**: renomear, mover para outra pasta, mostrar o arquivo ou remover.
+- **Botão direito numa pasta**: renomear ou apagar. Ao apagar uma pasta, os sons dela vão
+  para a Lixeira do Windows.
+- Tudo é salvo sozinho. Não existe botão de salvar.
 
-Para atualizar, rode o instalador da versão nova por cima. Se o efeito já estiver no microfone
-e a versão nova trouxer outro efeito, o instalador oferece **Atualizar o efeito no microfone**
-(o som do PC reinicia por alguns segundos; desmarque se estiver numa chamada). Uma instalação
-antiga feita pelo `install-app.ps1` anterior (em `%LOCALAPPDATA%\Programs\MicPad`) é removida
-sozinha, sem mexer no efeito nem nos seus sons.
+### A bolinha de status
 
-Depois, no MicPad:
+| Cor      | O que quer dizer                                                     |
+|----------|----------------------------------------------------------------------|
+| Verde    | Tudo certo: algum programa está usando o microfone e ouve os sons    |
+| Cinza    | Pronto para usar, mas nenhum programa está usando o microfone agora  |
+| Vermelho | Algo precisa da sua atenção: leia a mensagem ao lado                 |
 
-1. Escolha o microfone no topo da janela.
-2. Clique em **Instalar no microfone** e aceite o pedido de administrador. O som do PC
-   reinicia por alguns segundos.
-3. Arraste seus sons para a janela.
+Quando aparece um botão ao lado da mensagem (por exemplo **Instalar no microfone** ou
+**Atualizar efeito**), é só clicar nele.
 
-## Uso
+### Dicas
 
-- Clique num som para tocar e clique de novo para parar. Um som novo interrompe o anterior.
-- **Parar tudo** (ou **Esc**) para qualquer som.
-- Botão direito numa pasta para renomear ou apagar. Num som: renomear, mover para outra pasta,
-  mostrar no Explorer ou remover.
-- Seus sons e configurações ficam em `%APPDATA%\MicPad` e são salvos automaticamente.
+- **No Discord e em programas parecidos**, escolha o microfone pelo nome em vez de "Padrão".
+- **Para se ouvir no fone**, use o **Ouvir meu mic** do MicPad, e não a opção "Escutar este
+  dispositivo" do Windows. Com as duas ligadas você se ouve em dobro. O MicPad avisa quando a
+  do Windows está ligada.
+- **Antes de clicar em instalar, atualizar ou remover**, saia da chamada: o som do computador
+  some por alguns segundos.
 
-O ponto ao lado do status:
+## Problemas comuns
 
-| Cor      | Significado                                                         |
-|----------|---------------------------------------------------------------------|
-| Verde    | Efeito ativo: algum programa está usando o microfone                |
-| Cinza    | Efeito instalado, mas nenhum programa está usando o microfone agora |
-| Vermelho | Efeito não instalado neste microfone                                |
+**A bolinha está vermelha e diz "Efeito não instalado neste microfone"**
+Clique em **Instalar no microfone**. Isso pode acontecer depois de atualizar o driver do
+microfone ou de trocar de microfone.
 
-Dicas:
+**A bolinha está vermelha e diz "Efeitos de áudio desativados neste microfone"**
+Clique em **Corrigir** e em **Sim** quando o Windows pedir.
 
-- No Discord e programas parecidos, escolha o microfone pelo nome em vez de "Padrão". O
-  "Padrão" pode usar o dispositivo de comunicação do Windows, que nem sempre é o mesmo.
-- Use o **Ouvir meu mic** em vez da opção do Windows "Escutar este dispositivo". Com as duas
-  ligadas você se ouve em dobro; o MicPad avisa quando a do Windows está ligada.
+**A mensagem diz "Efeito parado: o Windows está usando “Voice Clarity”"**
+Uma opção do Windows está desligando os efeitos do microfone. Clique em **Abrir
+configurações**. Na página que abrir, em **Aprimoramentos de áudio**, escolha **Efeitos Padrão
+do Dispositivo**. O MicPad volta a funcionar na hora.
 
-## Desinstalar
+**A mensagem pede para atualizar o efeito**
+Clique em **Atualizar efeito** e em **Sim** quando o Windows pedir. Se você usava a versão 1.0,
+isso também faz os sons chegarem em navegadores (WhatsApp Web, Meet, Discord no navegador).
 
-- **Configurações > Aplicativos > Aplicativos instalados > MicPad > Desinstalar** tira o
-  efeito de todos os microfones, restaura a configuração original deles e remove o app, os
-  atalhos e os logs (`C:\ProgramData\MicPad`). Seus sons em `%APPDATA%\MicPad` continuam
-  guardados. Se não der para tirar o efeito, a desinstalação para e o MicPad continua
-  instalado, para você poder tentar de novo.
-- Para tirar só o efeito: menu **⋯** > **Remover efeito do microfone**. O MicPad restaura a
-  configuração original do microfone.
+**Um programa específico não recebe os sons**
+Confira se ele está usando o mesmo microfone que você escolheu no MicPad (pelo nome, não
+"Padrão"). Alguns poucos programas usam o microfone direto, sem passar
+pelos efeitos do Windows, e esses não recebem os sons.
 
-## Solução de problemas
+**O microfone parou de funcionar**
+No MicPad, clique no **⋯** (canto superior direito) e em **Remover efeito do microfone**. O
+microfone volta a ser como era antes do MicPad.
 
-- **Status vermelho, "Efeito não instalado neste microfone"**: atualizar o driver do microfone
-  pode apagar o registro do efeito; é só instalar de novo.
-- **Status vermelho, "Efeito parado: o Windows está usando “Voice Clarity”"**: nas
-  Configurações do Windows, em Sistema > Som > propriedades do microfone, a opção
-  **Aprimoramentos de áudio** está num pacote de efeitos do Windows. Com ele, o Windows deixa
-  de fora os efeitos do dispositivo, o MicPad entre eles, sem nenhum erro. O botão **Abrir
-  configurações** leva até essa página; escolha **Efeitos Padrão do Dispositivo** e o MicPad
-  volta na hora. O MicPad não muda essa opção por você.
-- **O status pede "atualize o efeito" / "atualize para funcionar em navegadores"**: o efeito
-  está no microfone do jeito que as versões 1.0.x instalavam (efeito de modo). Assim ele fica
-  de fora dos programas que abrem o microfone em modo *raw*, que é o caso dos navegadores
-  (WhatsApp Web, Meet, Discord no navegador) e de apps feitos com Electron. O botão
-  **Atualizar efeito** instala de novo no microfone, na posição que entra em todos.
-- **Um programa não recebe os sons**: programas que abrem o microfone em modo exclusivo pulam
-  os efeitos do Windows. Confira também se o programa está usando o microfone certo.
-- **O microfone parou de funcionar**: remova o efeito pelo menu **⋯** e confira os logs:
-  - instalação do efeito: `C:\ProgramData\MicPad\install.log`
-  - efeito: `C:\ProgramData\MicPad\apo\apo.log`
-- **O instalador avisou que o efeito não foi atualizado**: o app novo foi instalado, mas o
-  efeito no microfone ficou o antigo. Abra o MicPad e clique em **Atualizar efeito**; o motivo
-  está em `C:\ProgramData\MicPad\install.log`.
-- **A desinstalação parou dizendo que não conseguiu tirar o efeito**: nada foi removido. Abra o
-  MicPad, use **⋯** > **Remover efeito do microfone** e desinstale de novo.
-- **Log do instalador**: o instalador grava `Setup Log <data>.txt` e o desinstalador (também
-  quando chamado pelas Configurações do Windows) grava `Uninstall Log <data>.txt`, os dois na
-  pasta `%TEMP%`. Para escolher o arquivo: `MicPad-Setup-<versão>.exe /LOG="C:\caminho\setup.txt"`.
-- **Instalação sem perguntas** (várias máquinas, scripts): `/SILENT` ou `/VERYSILENT`, mais
-  `/SUPPRESSMSGBOXES` para não mostrar nem os avisos. `/MERGETASKS="desktopicon"` cria o atalho
-  na Área de Trabalho; `/MERGETASKS="!updateeffect"` não atualiza o efeito. O desinstalador
-  (`C:\Program Files\MicPad\unins000.exe`) aceita `/SILENT`, `/VERYSILENT` e `/SUPPRESSMSGBOXES`.
-- **Outro soundboard que também usa efeito no microfone** (o Soundpad, por exemplo): os dois
-  convivem, e a instalação não mexe nos efeitos dos outros programas.
+**Ao atualizar o MicPad, o instalador avisou que o efeito não foi atualizado**
+Abra o MicPad e clique em **Atualizar efeito**.
 
-## Compilar
+**A desinstalação parou dizendo que não conseguiu tirar o efeito**
+Nada foi removido. Abra o MicPad, clique em **⋯** > **Remover efeito do microfone** e
+desinstale de novo.
 
-Requisitos:
+**Tenho outro programa de sons, como o Soundpad**
+Os dois funcionam juntos. O MicPad não mexe nos outros programas.
 
-- .NET 8 SDK
-- Visual Studio Build Tools com C++ (MSVC)
-- Para gerar o instalador: [Inno Setup 6](https://jrsoftware.org/isinfo.php)
-  (`winget install JRSoftware.InnoSetup`)
+Se nada disso resolver, o menu **⋯** > **Abrir log de instalação** abre um arquivo com o
+histórico do que aconteceu, que você pode mandar para quem estiver te ajudando.
 
-```powershell
-.\build.ps1              # efeito + testes + app em dist\
-.\build.ps1 -Installer   # o mesmo e, no fim, o instalador em release\
-```
+## Como atualizar
 
-Compila o efeito (C++), roda os testes e publica o app em `dist\` (versão de desenvolvimento,
-que usa o .NET 8 instalado). Se o Windows SDK instalado não tiver os headers necessários, o
-script baixa uma vez o SDK oficial do NuGet (~200 MB) para `.tools\winsdk`.
+Baixe o instalador da versão nova e abra por cima. Seus sons continuam lá. Se o instalador
+oferecer **Atualizar o efeito no microfone**, deixe marcado (e saia da chamada antes, porque o
+som some por alguns segundos).
 
-Com `-Installer`, o `installer\build.ps1` publica o app self-contained (com o .NET embutido) em
-`build\setup\app` e gera `release\MicPad-Setup-<versão>.exe` e `release\SHA256SUMS.txt`. A
-versão vem de `<Version>` em `app\MicPad.csproj`; `-Version 1.2.3` usa outra. O instalador não é
-assinado digitalmente.
+Vindo da versão 1.0: depois de instalar, abra o MicPad e clique em **Atualizar efeito**. Só
+assim os sons passam a chegar também nos navegadores.
 
-### Testes
+## Como desinstalar
 
-- `.\apo\build.ps1 -Test`: carrega a DLL do efeito como o Windows faz e testa formatos,
-  mistura, ressampling, deriva de clock e criação por agregação COM.
-- `dotnet run --project tests\MicPad.Tests -c Release`: testes do app (mixagem do fone e
-  biblioteca de cópias).
-- `.\tools\test-real-mic.ps1`: teste no microfone real, com o efeito instalado. Ele toca um
-  bipe no microfone, então não use durante uma chamada.
-- `.\tools\apo-status.ps1`: mostra os efeitos instalados no microfone e o fim do log do
-  efeito; como administrador, mostra também se o `audiodg.exe` carregou a DLL.
+Vá em **Configurações do Windows > Aplicativos > Aplicativos instalados**, procure o **MicPad**
+e clique em **Desinstalar**. O microfone volta a ser exatamente como era antes.
 
-### Detalhes técnicos
+Seus sons não são apagados: eles continuam guardados na pasta `%APPDATA%\MicPad` (para abrir,
+cole esse endereço na barra do Explorador de Arquivos). Se instalar o MicPad de novo, eles voltam.
 
-- O efeito é registrado como **efeito de endpoint** (EFX): uma instância para o microfone,
-  antes de o Windows separar o áudio por modo, então ele entra em todo stream, inclusive em
-  modo *raw* (o que o Chromium usa). As versões 1.0.x registravam como efeito de modo (MFX),
-  que o Windows não cria para streams *raw*; a instalação tira o MicPad dessa lista.
-- O **Ouvir meu mic** também lê em modo *raw*, então os sons já vêm nele: com o retorno
-  ligado, a cópia que iria direto para o fone fica muda, para você não ouvir cada som duas
-  vezes (o volume **No fone** deixa de valer para os sons).
-- App e efeito conversam por um anel em memória compartilhada (`Global\MicPadMixV1`,
-  48 kHz estéreo). O efeito converte para a taxa do microfone e corrige a deriva de clock
-  entre os dois.
-- A instalação guarda os valores originais do registro do microfone em
-  `HKLM\SOFTWARE\MicPad\Backup` e os restaura ao remover.
-- A DLL do efeito não é assinada digitalmente. O Windows 11 carrega efeitos registrados assim,
-  mas políticas corporativas mais rígidas podem bloquear.
-- `MICPAD_DATA_DIR` aponta a biblioteca para outra pasta (testes ou uso portátil).
+Se quiser só desligar o MicPad do microfone, sem desinstalar: menu **⋯** > **Remover efeito do
+microfone**.
 
-### Estrutura
+## Para desenvolvedores
 
-```
-apo/              efeito de áudio (C++) e seus testes
-app/              MicPad (C#, WPF, NAudio)
-tests/            testes do app
-tools/            MicProbe, teste no microfone real, diagnóstico, gerador do ícone
-installer/        instalador (Inno Setup: MicPad.iss e o build.ps1 que gera o Setup)
-docs/             imagens do README
-build.ps1         compila e testa tudo (-Installer gera também o instalador)
-install-app.ps1   instala no PC com o instalador gerado (atalho de desenvolvimento)
-```
+Como compilar, testar e como o MicPad funciona por dentro: [docs/DESENVOLVIMENTO.md](docs/DESENVOLVIMENTO.md).
