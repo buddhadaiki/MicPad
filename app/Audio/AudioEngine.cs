@@ -50,7 +50,13 @@ public sealed class AudioEngine : IDisposable
     private volatile float _phoneGain = 0.5f;
     private volatile float _monitorGain = 0.8f;
     private volatile bool _monitorEnabled;
-    private volatile bool _monitorCarriesSounds;
+    private volatile bool _apoOnMonitoredMic;
+    private volatile bool _apoInRawStreams;
+
+    // The volume each path used in its last block (NaN before the first): a new volume is
+    // reached along a ramp over the next block, never as a step in the waveform.
+    private float _micGainUsed = float.NaN;
+    private float _phoneGainUsed = float.NaN;
 
     public AudioEngine()
     {
@@ -75,16 +81,33 @@ public sealed class AudioEngine : IDisposable
     public float MonitorGain { get => _monitorGain; set => _monitorGain = Math.Clamp(value, 0f, 2f); }
     public bool MonitorEnabled => _monitorEnabled;
 
-    /// <summary>False when the microphone refused RAW mode, so the monitor also carries the APO mix.</summary>
-    public bool MonitorIsRaw => _capture is not { Error: null } || _capture.IsRaw;
     public string? MonitorError => _capture?.Error;
 
+    /// <summary>Set by the UI while the APO is running on the monitored microphone.</summary>
+    public bool ApoOnMonitoredMic { get => _apoOnMonitoredMic; set => _apoOnMonitoredMic = value; }
+
     /// <summary>
-    /// Set by the UI when the APO is installed on the monitored microphone. Combined with a
-    /// non-RAW monitor it means the sounds already come back through the monitor, so the
-    /// headphone copy is muted to avoid hearing them twice.
+    /// Set by the UI while the APO runs there as an endpoint effect, which RAW streams go
+    /// through as well (the mode effect of earlier versions was left out of them).
     /// </summary>
-    public bool ApoOnMonitoredMic { get => _monitorCarriesSounds; set => _monitorCarriesSounds = value; }
+    public bool ApoInRawStreams { get => _apoInRawStreams; set => _apoInRawStreams = value; }
+
+    /// <summary>
+    /// True while the monitor is what brings the sounds to the headphones: the microphone it
+    /// captures already has them mixed in by the APO. The headphone copy is muted meanwhile,
+    /// or every sound would be heard twice.
+    /// </summary>
+    public bool MonitorCarriesSounds =>
+        _capture is { Error: null } capture &&
+        SoundsComeThroughMonitor(_monitorEnabled, capture.IsRaw, _apoOnMonitoredMic, _apoInRawStreams);
+
+    /// <summary>
+    /// The rule behind <see cref="MonitorCarriesSounds"/>. A RAW capture (what the monitor asks
+    /// for) only has the sounds when the APO is an endpoint effect; a microphone that refused
+    /// RAW gives a normal stream, which has them wherever the APO is.
+    /// </summary>
+    internal static bool SoundsComeThroughMonitor(bool monitorOn, bool captureIsRaw, bool apoOnMic, bool apoInRawStreams) =>
+        monitorOn && apoOnMic && (!captureIsRaw || apoInRawStreams);
 
     public MicLinkStatus LinkStatus => _writer.GetStatus();
 
@@ -293,16 +316,19 @@ public sealed class AudioEngine : IDisposable
     {
         Array.Clear(buffer, 0, frames * 2);
         float gain = _micGain;
-        foreach (var v in _voices) MixVoice(v, ref v.Mic, buffer, 0, frames, gain);
+        float from = float.IsNaN(_micGainUsed) ? gain : _micGainUsed;
+        _micGainUsed = gain;
+        foreach (var v in _voices) MixVoice(v, ref v.Mic, buffer, 0, frames, from, gain);
     }
 
     private void RenderPhone(float[] buffer, int offset, int frames)
     {
         Array.Clear(buffer, offset, frames * 2);
         bool monitor = _monitorEnabled;
-        bool soundsViaMonitor = monitor && _monitorCarriesSounds && _capture is { IsRaw: false };
-        float gain = soundsViaMonitor ? 0f : _phoneGain;
-        foreach (var v in _voices) MixVoice(v, ref v.Phone, buffer, offset, frames, gain);
+        float gain = MonitorCarriesSounds ? 0f : _phoneGain;
+        float from = float.IsNaN(_phoneGainUsed) ? gain : _phoneGainUsed;
+        _phoneGainUsed = gain;
+        foreach (var v in _voices) MixVoice(v, ref v.Phone, buffer, offset, frames, from, gain);
 
         if (monitor) _monitorReader.Mix(buffer, offset, frames, _monitorGain);
 
@@ -315,10 +341,13 @@ public sealed class AudioEngine : IDisposable
         }
     }
 
-    private static void MixVoice(Voice v, ref PathState s, float[] dest, int offset, int frames, float gain)
+    /// <summary>Adds one voice to the block; the volume goes from <paramref name="gainFrom"/> to <paramref name="gainTo"/> across the block.</summary>
+    private static void MixVoice(Voice v, ref PathState s, float[] dest, int offset, int frames, float gainFrom, float gainTo)
     {
         if (s.Done != 0) return;
         bool stopping = v.StopRequested;
+        float gainStep = (gainTo - gainFrom) / frames;
+        int skipped = 0;
         if (s.Delay > 0)
         {
             if (stopping)
@@ -330,6 +359,7 @@ public sealed class AudioEngine : IDisposable
             s.Delay -= wait;
             offset += wait * 2;
             frames -= wait;
+            skipped = wait;
             if (frames == 0) return;
         }
         float[] data = v.Clip.Samples;
@@ -341,6 +371,7 @@ public sealed class AudioEngine : IDisposable
         long src = s.Pos * 2;
         for (int i = 0; i < n; i++)
         {
+            float gain = gainStep == 0f ? gainTo : gainFrom + gainStep * (skipped + i + 1);
             float g = stopping ? gain * (s.Fade - i) / FadeFrames : gain;
             dest[offset + 2 * i] += data[src + 2 * i] * g;
             dest[offset + 2 * i + 1] += data[src + 2 * i + 1] * g;
@@ -364,6 +395,7 @@ public sealed class AudioEngine : IDisposable
                 var output = new WasapiOut(device, AudioClientShareMode.Shared, true, 50);
                 output.Init(new SampleToWaveProvider(_phoneMix));
                 output.PlaybackStopped += OnPlaybackStopped;
+                AlignPhoneWithMic();
                 output.Play();
                 _output = output;
                 _outputRunning = true;
@@ -380,6 +412,24 @@ public sealed class AudioEngine : IDisposable
                 }
                 ScheduleOutputRestart(TimeSpan.FromSeconds(3));
             }
+        }
+    }
+
+    /// <summary>
+    /// The microphone copy of a sound follows the clock; the headphone copy only advances
+    /// while the playback device pulls it. After the device was away (headset unplugged,
+    /// default output changed, audio service restarted) every sound continues on the
+    /// headphones from where the microphone is, so the user hears what the others hear.
+    /// Called with no playback device running.
+    /// </summary>
+    internal void AlignPhoneWithMic()
+    {
+        foreach (var v in _voices)
+        {
+            v.Phone.Delay = v.Mic.Delay;
+            v.Phone.Fade = v.Mic.Fade;
+            Volatile.Write(ref v.Phone.Pos, Volatile.Read(ref v.Mic.Pos));
+            Volatile.Write(ref v.Phone.Done, Volatile.Read(ref v.Mic.Done));
         }
     }
 

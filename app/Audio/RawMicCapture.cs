@@ -4,10 +4,11 @@ namespace MicPad.Audio;
 
 /// <summary>
 /// Captures a microphone through WASAPI (shared mode) and delivers 48 kHz stereo float.
-/// It asks for the RAW processing mode, which bypasses the audio effects on the
-/// endpoint, including the MicPad APO: the "hear my mic" monitor then carries only
-/// the voice, and the sounds are not heard twice. <see cref="IsRaw"/> reports whether
-/// the device accepted RAW mode.
+/// It asks for the RAW processing mode, which skips the stream and mode effects of the
+/// endpoint (noise suppression and the like), so the "hear my mic" monitor is the plain
+/// microphone. The MicPad APO is an endpoint effect and is in RAW streams too: see
+/// <see cref="AudioEngine.MonitorCarriesSounds"/> for how the sounds are kept from being
+/// heard twice. <see cref="IsRaw"/> reports whether the device accepted RAW mode.
 /// </summary>
 internal sealed class RawMicCapture : IDisposable
 {

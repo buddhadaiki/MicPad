@@ -12,8 +12,8 @@ $ErrorActionPreference = 'Stop'
 
 $clsid = '{BB6DD259-C6E6-406E-8D61-222D6CE86900}'
 if (-not $Mic) {
-    $userLib = Join-Path $env:APPDATA 'MicPad\library.json'
-    if (Test-Path $userLib) { $Mic = (Get-Content $userLib -Raw | ConvertFrom-Json).MicDeviceId }
+    . (Join-Path $PSScriptRoot 'Get-MicPadMic.ps1')
+    $Mic = Get-MicPadMic
     if (-not $Mic) { throw 'Passe -Mic <id do microfone>.' }
 }
 $endpoint = ($Mic -split '\.')[-1]
@@ -58,9 +58,38 @@ foreach ($title in $lists.Keys) {
     if (-not $fx -or -not $fx.$listKey) { Write-Host '  (vazia)' } else { $effects | ForEach-Object { Write-Host "  $(Get-EffectName $_)" } }
     if ($fx -and $fx.$modesKey) { Write-Host "  modos: $((@($fx.$modesKey) | ForEach-Object { Get-ModeName $_ }) -join ', ')" }
 }
+$in = @{}
+foreach ($title in $lists.Keys) { $in[$title] = $fx -and (@($fx.($lists[$title][0])) -contains $clsid) }
+Write-Host ''
+if ($in['Efeitos de endpoint (EFX)'] -and -not $in['Efeitos de modo (MFX)'] -and -not $in['Efeitos de stream (SFX)']) {
+    Write-Host 'MicPad: efeito de endpoint. Entra em todo stream do microfone, inclusive raw (navegadores).'
+} elseif ($in.Values -contains $true) {
+    Write-Host 'MicPad: posição ANTIGA (efeito de stream/modo, ou em mais de uma lista). Programas que abrem o'
+    Write-Host '        microfone em modo raw (navegadores) não recebem os sons. No app: "Atualizar efeito".'
+} else {
+    Write-Host 'MicPad: NÃO está em nenhuma lista de efeitos deste microfone.'
+}
 if ($fx -and $fx.'{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5' -eq 1) {
     Write-Host ''
     Write-Host 'ATENÇÃO: "Desativar todos os efeitos" (Disable_SysFx) está ligado neste microfone.'
+}
+# "Aprimoramentos de áudio" (Configurações > Som > propriedades do microfone): um pacote de
+# efeitos como o Voice Clarity faz o audiodg ignorar as listas acima e o MicPad fica de fora sem
+# erro nenhum. Mesma regra do app (EndpointEffects.SelectedEffectsPack): o valor aponta para um
+# GUID registrado em MMDevices\EffectsPacks.
+$packId = $devProps.'{c876062a-a276-4ed6-b15b-3962e69007f8},2'
+$packsKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\EffectsPacks'
+if ($packId -and (Test-Path "$packsKey\$packId")) {
+    $instance = (Get-ItemProperty "$packsKey\$packId" -ErrorAction SilentlyContinue).'{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},27'
+    $dev = if ($instance) { Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Enum\$instance" -ErrorAction SilentlyContinue }
+    # "@oem65.inf,%apo.componentdesc%;Voice Clarity": o texto depois do último ';'.
+    $packName = @($dev.FriendlyName, $dev.DeviceDesc) | Where-Object { $_ } |
+        ForEach-Object { ($_ -split ';')[-1].Trim() } | Where-Object { $_ -and -not $_.StartsWith('@') } |
+        Select-Object -First 1
+    if (-not $packName) { $packName = $packId }
+    Write-Host ''
+    Write-Host "ATENÇÃO: os aprimoramentos de áudio deste microfone estão em `"$packName`". O Windows ignora as"
+    Write-Host '         listas acima e o MicPad não roda. Para voltar: "Efeitos Padrão do Dispositivo".'
 }
 
 Write-Host ''

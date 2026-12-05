@@ -2,10 +2,12 @@
 //
 // Uso: MicProbe <deviceId> <segundos> <other|comms|speech|raw> [saida.wav]
 //
-//   other   modo normal (o que Discord, OBS e jogos usam por padrão)  -> efeitos de modo DEFAULT
+//   other   modo normal                                                -> efeitos de modo DEFAULT
 //   comms   categoria de comunicação                                   -> modo COMMUNICATIONS
 //   speech  categoria de fala                                          -> modo SPEECH
-//   raw     sem efeitos (é o que o "Ouvir meu mic" do MicPad usa)      -> o MicPad NÃO pode aparecer
+//   raw     sem efeitos de stream e de modo (navegadores Chromium, apps Electron e o "Ouvir meu
+//           mic" abrem assim) -> o MicPad, que é efeito de endpoint, TEM que aparecer
+// Que modo cada programa usa só vale medido; o Discord de desktop, Teams, Zoom e OBS não foram.
 //
 // Imprime, a cada 250 ms, rms, pico e a amplitude de 440 Hz e 880 Hz (Goertzel), e no fim uma
 // linha "RESUMO" que o tools\test-real-mic.ps1 lê (pares chave=valor; descontinuidades = pacotes que o
@@ -14,6 +16,7 @@
 // SetClientProperties.
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
+using L = MicPad.Audio.SharedMemoryLayout;
 
 if (args.Length < 3)
 {
@@ -58,6 +61,7 @@ finally
 Guid ciid = typeof(IAudioCaptureClient).GUID;
 Check(client.GetService(ref ciid, out object cco), "GetService");
 var cc = (IAudioCaptureClient)cco;
+int listenersBefore = LiveEffectInstances();
 Check(client.Start(), "Start");
 Console.WriteLine($"modo {cat}: {rate} Hz, {ch} canal(is); gravando {seconds} s a partir de {DateTime.Now:HH:mm:ss.fff}");
 
@@ -87,15 +91,20 @@ while ((DateTime.Now - t0).TotalSeconds < seconds)
     if (!sectionChecked && (DateTime.Now - t0).TotalSeconds > 1)
     {
         sectionChecked = true;
-        try
-        {
-            using var m = MemoryMappedFile.OpenExisting(@"Global\MicPadMixV1", MemoryMappedFileRights.Read);
-            Console.WriteLine(@"memória compartilhada Global\MicPadMixV1: existe (o efeito está rodando)");
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($@"memória compartilhada Global\MicPadMixV1: não existe ({ex.GetType().Name})");
-        }
+        // A seção existir não basta: ela continua de pé enquanto alguém a mantém aberta (o
+        // próprio MicPad, por exemplo). E contar instâncias só prova o negativo: com o
+        // microfone aberto aqui, nenhuma instância viva = o efeito não está neste stream. Uma ou
+        // mais não provam o positivo, porque podem ser de outro stream e porque um efeito de
+        // modo é um só para todos os streams do mesmo modo (não nasce uma instância a mais). A
+        // prova de que o som chega é o tom: tools\test-real-mic.ps1.
+        int during = LiveEffectInstances();
+        if (during < 0)
+            Console.WriteLine("efeito: a memória compartilhada não existe -> o efeito NÃO está neste stream");
+        else if (during == 0)
+            Console.WriteLine("efeito: nenhuma instância processando -> o efeito NÃO está neste stream");
+        else
+            Console.WriteLine($"efeito: {during} instância(s) processando agora ({Math.Max(listenersBefore, 0)} antes de abrir o microfone); " +
+                "pode ser deste ou de outro stream (a prova é o tom)");
     }
 }
 client.Stop();
@@ -142,6 +151,35 @@ static void WriteFloatWav(string path, int rate, List<float> samples)
 }
 
 static void Check(int hr, string what) { if (hr < 0) throw new Exception($"{what} falhou: 0x{hr:X8}"); }
+
+// Instâncias de processamento do efeito vivas agora (mesma regra do app, MicRingWriter: slot em
+// uso com heartbeat recente); -1 sem a seção. Respeita MICPAD_SHM_NAME, como o app. O layout e
+// o nome da seção vêm de app\Audio\SharedMemoryLayout.cs (ligado no .csproj).
+static int LiveEffectInstances()
+{
+    string name = Environment.GetEnvironmentVariable(L.SectionNameEnv) is { Length: > 0 } n ? n : L.SectionName;
+    try
+    {
+        using var m = MemoryMappedFile.OpenExisting(name, MemoryMappedFileRights.Read);
+        using var v = m.CreateViewAccessor(0, L.OffSlots + L.MaxSlots * L.SlotSize, MemoryMappedFileAccess.Read);
+        if (v.ReadInt32(L.OffMagic) != L.Magic) return 0; // 'MPAD' ainda não escrito
+        if (v.ReadInt32(L.OffVersion) != L.Version)
+            throw new InvalidOperationException($"seção {name} com versão {v.ReadInt32(L.OffVersion)}, a sonda conhece a {L.Version}");
+        long now = Environment.TickCount64;
+        int live = 0;
+        for (int i = 0; i < L.MaxSlots; i++)
+        {
+            long slot = L.OffSlots + i * L.SlotSize;
+            long hb = v.ReadInt64(slot + L.SlotHeartbeat);
+            if (v.ReadInt32(slot + L.SlotState) == 1 && hb != 0 && now - hb < L.SlotAliveMs) live++;
+        }
+        return live;
+    }
+    catch (FileNotFoundException)
+    {
+        return -1;
+    }
+}
 
 [StructLayout(LayoutKind.Sequential)]
 struct AudioClientProperties { public uint cbSize; public int bIsOffload; public int eCategory; public int Options; }

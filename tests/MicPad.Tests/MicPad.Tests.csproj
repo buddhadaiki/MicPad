@@ -15,4 +15,10 @@
     <ProjectReference Include="..\..\app\MicPad.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Formatos que o Windows lê mas não grava (FLAC, AAC puro): 1 s de 440 Hz a 0,5,
+         gerados pelo ffmpeg (aevalsrc). -->
+    <None Include="fixtures\*" CopyToOutputDirectory="PreserveNewest" LinkBase="fixtures" />
+  </ItemGroup>
+
 </Project>

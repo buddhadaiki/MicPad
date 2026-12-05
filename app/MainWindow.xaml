@@ -179,7 +179,7 @@
                     <Button.ContextMenu>
                         <ContextMenu>
                             <MenuItem Header="Reinstalar efeito no microfone" Click="Install_Click" />
-                            <MenuItem Header="Remover efeito do microfone" Click="Uninstall_Click" IsEnabled="{Binding IsInstalled}" />
+                            <MenuItem Header="Remover efeito do microfone" Click="Uninstall_Click" IsEnabled="{Binding CanRemoveEffect}" />
                             <Separator />
                             <MenuItem Header="Adicionar sons…" Click="AddSounds_Click" />
                             <MenuItem Header="Abrir pasta de dados" Click="OpenDataFolder_Click" />
@@ -190,10 +190,10 @@
             </Grid>
         </Border>
 
-        <!-- Monitor hint -->
+        <!-- Hint: what to do about the effects pack, the monitor or "Listen to this device" -->
         <Border Grid.Row="1" Background="#2A2416" BorderBrush="#4A3F1F" BorderThickness="0,0,0,1" Padding="20,7"
                 Visibility="{Binding MonitorHint, Converter={StaticResource NotEmptyToVis}}">
-            <TextBlock Text="{Binding MonitorHint}" Foreground="#E8C66A" FontSize="12" />
+            <TextBlock Text="{Binding MonitorHint}" Foreground="#E8C66A" FontSize="12" TextWrapping="Wrap" />
         </Border>
 
         <!-- Body -->

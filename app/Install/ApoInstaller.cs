@@ -12,7 +12,34 @@ namespace MicPad.Install;
 
 public readonly record struct ApoInstallInfo(bool Registered, bool AttachedToMic, bool EffectsDisabled)
 {
-    public bool Ready => Registered && AttachedToMic && !EffectsDisabled;
+    public bool Ready => Registered && AttachedToMic && !EffectsDisabled && EffectsPack == null;
+
+    /// <summary>
+    /// MicPad's CLSID has an InprocServer32 key, whether or not the file it names exists
+    /// (<see cref="Registered"/> needs the file).
+    /// </summary>
+    public bool ClsidRegistered { get; init; }
+
+    /// <summary>
+    /// Something of the effect is left to remove: the DLL, its registration, or MicPad on this
+    /// microphone's effect list (which stays there when the DLL is deleted by hand).
+    /// </summary>
+    public bool CanUninstall => Registered || ClsidRegistered || AttachedToMic;
+
+    /// <summary>
+    /// Set when Windows runs an effects pack on this microphone ("Audio enhancements" = Voice
+    /// Clarity) in place of the device's effect lists, which leaves MicPad out without any
+    /// error: the pack's name, or "" when it has none. Null when the device's effects are in use.
+    /// </summary>
+    public string? EffectsPack { get; init; }
+
+    /// <summary>
+    /// MicPad is on this microphone the way an earlier version installed it
+    /// (<see cref="EffectPlacement.Old"/>). It works for programs that open the microphone in a
+    /// normal mode; programs that open it RAW (browsers, Electron apps) never get the sounds.
+    /// Installing again on the microphone moves it.
+    /// </summary>
+    public bool OldPlacement { get; init; }
 
     /// <summary>
     /// The effect is registered, but not from the expected place or with a DLL different from the
@@ -26,12 +53,15 @@ public readonly record struct ApoInstallInfo(bool Registered, bool AttachedToMic
 /// Installs the MicPad APO the same way Windows audio effects are installed:
 ///  1. copies apo\MicPadApo.dll (shipped with the app) to Program Files\MicPad and registers it
 ///     (COM + APO keys);
-///  2. appends its CLSID to the microphone's composite mode-effect list
-///     (PKEY_CompositeFX_ModeEffectClsid, Windows 11) after backing up the values it touches.
-///     A mode effect (MFX) runs once per processing mode for every app that opens the mic in
-///     that mode; RAW is left out, so MicPad's own monitor hears the voice without the sounds.
-///     Earlier versions used the stream-effect list (SFX), which some drivers/setups never run;
-///     the installer moves MicPad out of it (see <see cref="EndpointEffects"/>);
+///  2. appends its CLSID to the microphone's composite endpoint-effect list
+///     (PKEY_CompositeFX_EndpointEffectClsid, Windows 11) after backing up the values it touches.
+///     An endpoint effect (EFX) runs once for the microphone, below the point where Windows
+///     splits it into processing modes, so every program gets the sounds, including the ones
+///     that open the microphone RAW (Chromium: browsers and Electron apps). MicPad's own
+///     monitor reads RAW too, so it also hears the sounds (see AudioEngine.MonitorCarriesSounds).
+///     Earlier versions used the stream-effect list (SFX), which some drivers/setups never run,
+///     and then the mode-effect list (MFX), which Windows skips for RAW streams; the installer
+///     moves MicPad out of both (see <see cref="EndpointEffects"/>);
 ///  3. restarts the Windows audio service so audiodg.exe loads it.
 /// Everything except <see cref="GetInfo"/> and <see cref="IsListenEnabled"/> needs administrator rights.
 /// </summary>
@@ -40,6 +70,8 @@ public static class ApoInstaller
     public const string Clsid = "{BB6DD259-C6E6-406E-8D61-222D6CE86900}";
 
     private const string CaptureRoot = @"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
+    private const string EffectsPacksRoot = @"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\EffectsPacks";
+    private const string DeviceEnumRoot = @"SYSTEM\CurrentControlSet\Enum";
     private const string StateRoot = @"SOFTWARE\MicPad";
     private const string InprocServerKey = $@"SOFTWARE\Classes\CLSID\{Clsid}\InprocServer32";
     private const long MaxLogBytes = 1024 * 1024;
@@ -215,14 +247,49 @@ public static class ApoInstaller
         string? path = RegisteredDllPath();
         bool registered = !string.IsNullOrEmpty(path) && File.Exists(path);
         bool outdated = registered && ApoDllCheck.IsOutdated(path!, InstalledDllPath, BundledDllPath);
+        bool clsid = path != null;
         if (deviceId == null || !TryGetEndpointKey(deviceId, out var endpoint))
-            return new ApoInstallInfo(registered, false, false) { Outdated = outdated };
+            return new ApoInstallInfo(registered, false, false) { Outdated = outdated, ClsidRegistered = clsid };
 
         using var fx = Registry.LocalMachine.OpenSubKey($@"{CaptureRoot}\{endpoint}\FxProperties");
-        bool attached = EndpointEffects.ReadList(fx, EndpointEffects.CompositeMfxKey).Contains(Clsid, StringComparer.OrdinalIgnoreCase);
+        var placement = EndpointEffects.Placement(fx);
+        bool attached = placement != EffectPlacement.None;
         bool disabled = fx?.GetValue(EndpointEffects.DisableSysFxKey) is int v && v == 1;
-        return new ApoInstallInfo(registered, attached, disabled) { Outdated = outdated };
+        return new ApoInstallInfo(registered, attached, disabled)
+        {
+            Outdated = outdated,
+            ClsidRegistered = clsid,
+            OldPlacement = placement == EffectPlacement.Old,
+            EffectsPack = attached ? SelectedEffectsPackName(endpoint) : null,
+        };
     }
+
+    /// <summary>See <see cref="ApoInstallInfo.EffectsPack"/>. A read that fails counts as no pack.</summary>
+    private static string? SelectedEffectsPackName(string endpoint)
+    {
+        try
+        {
+            using var properties = Registry.LocalMachine.OpenSubKey($@"{CaptureRoot}\{endpoint}\Properties");
+            using var packs = Registry.LocalMachine.OpenSubKey(EffectsPacksRoot);
+            string? pack = EndpointEffects.SelectedEffectsPack(properties, packs);
+            if (pack == null) return null;
+            using var devices = Registry.LocalMachine.OpenSubKey(DeviceEnumRoot);
+            return EndpointEffects.EffectsPackName(packs, pack, devices) ?? "";
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The Windows Settings page with this microphone's properties (where "Audio enhancements"
+    /// is), or the general sound page when the id is not a full MMDevice id.
+    /// </summary>
+    public static string SoundSettingsUri(string? deviceId) =>
+        deviceId != null && DeviceIdPrefix.IsMatch(deviceId) && TryGetEndpointKey(deviceId, out _)
+            ? $"ms-settings:sound-properties?endpointId={deviceId}"
+            : "ms-settings:sound";
 
     /// <summary>The DLL path registered for MicPad's CLSID; null when the CLSID has no InprocServer32 key.</summary>
     public static string? RegisteredDllPath()
@@ -323,6 +390,23 @@ public static class ApoInstaller
         return true;
     }
 
+    /// <summary>
+    /// Deletes MicPad's CLSID and APO keys under <paramref name="root"/> (HKLM in real use, a
+    /// scratch tree in tests), the same ones DllUnregisterServer deletes. True when any existed.
+    /// </summary>
+    internal static bool RemoveComRegistration(RegistryKey root)
+    {
+        bool any = false;
+        foreach (var path in new[] { $@"SOFTWARE\Classes\CLSID\{Clsid}",
+                                     $@"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{Clsid}" })
+        {
+            using (var k = root.OpenSubKey(path)) { if (k == null) continue; }
+            root.DeleteSubKeyTree(path, throwOnMissingSubKey: false);
+            any = true;
+        }
+        return any;
+    }
+
     public static void Uninstall()
     {
         TrySecureDataDirs();
@@ -364,6 +448,10 @@ public static class ApoInstaller
                 RunRegsvr32(InstalledDllPath, register: false);
                 DeleteDll(InstalledDllPath);
             }
+            // regsvr32 /u needs the file; with the DLL gone (or registered from another path)
+            // the keys stay unless removed here.
+            if (RemoveComRegistration(Registry.LocalMachine))
+                Log("Registro COM do efeito removido sem a DLL");
         });
         Registry.LocalMachine.DeleteSubKeyTree(StateRoot, throwOnMissingSubKey: false);
         Log("Desinstalação concluída");
@@ -384,7 +472,7 @@ public static class ApoInstaller
         if (fx == null) return;
         using var backup = Registry.LocalMachine.OpenSubKey($@"{StateRoot}\Backup\{endpoint}");
         var effects = EndpointEffects.Detach(fx, backup, Log);
-        Log($"Removido de {endpoint}; efeitos de modo restantes: {string.Join(", ", effects)}");
+        Log($"Removido de {endpoint}; efeitos de endpoint restantes: {string.Join(", ", effects)}");
     }
 
     // Administrators may read and set values under MMDevices but not create subkeys
@@ -525,19 +613,42 @@ public static class ApoInstaller
     /// Deletes the DLL, or schedules it for the next restart when it is still in use. The folder
     /// goes only when it is empty (the app may be installed in it), and never recursively.
     /// </summary>
-    private static void DeleteDll(string path)
+    internal static void DeleteDll(string path, int attempts = 10, int delayMs = 500)
     {
-        try
+        // The same patience as ReplaceDll: audiodg may take a moment to let go of it.
+        for (int attempt = 1; ; attempt++)
         {
-            File.Delete(path);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            if (MoveFileExW(path, null, MoveFileDelayUntilReboot))
-                Log($"Não foi possível apagar a DLL agora ({ex.Message}); ela será apagada no próximo reinício");
-            else
-                Log($"Não foi possível apagar a DLL agora ({ex.Message}) nem agendar para o reinício (erro {Marshal.GetLastWin32Error()})");
-            return;
+            try
+            {
+                File.Delete(path);
+                break;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt < attempts)
+                {
+                    Thread.Sleep(delayMs);
+                    continue;
+                }
+                // Still loaded. A loaded DLL can be renamed, only not deleted: move it out of
+                // the way and delete THAT at the restart. Scheduling the registered path itself
+                // would delete the DLL a reinstall puts there before the restart.
+                string aside = $"{path}.{Guid.NewGuid():N}.old";
+                try
+                {
+                    File.Move(path, aside);
+                }
+                catch (Exception moveError) when (moveError is IOException or UnauthorizedAccessException)
+                {
+                    Log($"Não foi possível apagar nem mover a DLL agora ({ex.Message}); ela fica onde está");
+                    return;
+                }
+                if (MoveFileExW(aside, null, MoveFileDelayUntilReboot))
+                    Log($"A DLL ainda está em uso; foi movida para {aside} e será apagada no próximo reinício");
+                else
+                    Log($"A DLL ainda está em uso; foi movida para {aside}, mas não consegui agendar a exclusão (erro {Marshal.GetLastWin32Error()})");
+                return;
+            }
         }
         try
         {

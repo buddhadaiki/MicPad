@@ -55,6 +55,32 @@ Write-Host "MicPad instalado em $dir"
 if ($Desktop) { Write-Host 'Atalho na Área de Trabalho criado.' }
 Write-Host 'Para desinstalar: Configurações > Aplicativos > Aplicativos instalados > MicPad > Desinstalar'
 
+# O código 0 do Setup não cobre a troca do efeito: se o "--update" falhar, a instalação segue
+# (de propósito) e só uma caixa de erro avisa. Aqui a conferência é pelo resultado: a DLL
+# registrada no COM (InprocServer32, a mesma fonte do app) tem de ser igual à do pacote.
+$effectOutdated = $false
+$registered = $null
+try {
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    # CLSID do MicPad (ApoInstaller.Clsid).
+    $key = $base.OpenSubKey('SOFTWARE\Classes\CLSID\{BB6DD259-C6E6-406E-8D61-222D6CE86900}\InprocServer32')
+    if ($key) { $registered = $key.GetValue(''); $key.Close() }
+    $base.Close()
+} catch { }
+$bundled = Join-Path $dir 'apo\MicPadApo.dll'
+if ($registered -and (Test-Path -LiteralPath $registered) -and (Test-Path -LiteralPath $bundled)) {
+    if ((Get-FileHash -LiteralPath $registered).Hash -ne (Get-FileHash -LiteralPath $bundled).Hash) {
+        $effectOutdated = $true
+        Write-Host ''
+        Write-Host 'ATENÇÃO: o app foi instalado, mas o efeito no microfone continua com a versão anterior.' -ForegroundColor Yellow
+        Write-Host '  Abra o MicPad e clique em "Atualizar efeito". Log: C:\ProgramData\MicPad\install.log' -ForegroundColor Yellow
+    } else {
+        Write-Host 'Efeito no microfone: igual ao do pacote.'
+    }
+} elseif ($registered) {
+    Write-Host "Não consegui conferir o efeito no microfone (registrado em $registered)."
+}
+
 if (-not $NoLaunch) {
     if (-not (Test-Path -LiteralPath $exe)) { throw "Não achei $exe" }
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -67,3 +93,4 @@ if (-not $NoLaunch) {
         Start-Process -FilePath $exe -WorkingDirectory $dir
     }
 }
+if ($effectOutdated) { exit 3 }

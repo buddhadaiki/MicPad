@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -184,6 +185,20 @@ int wmain(int argc, wchar_t** argv) {
     swprintf_s(shmName, L"Local\\MicPadTest_%lu", GetCurrentProcessId());
     SetEnvironmentVariableW(MICPAD_SHM_NAME_ENV, shmName);
 
+    // The effect logs to %ProgramData%\MicPad\apo: a private folder here, never the real one.
+    wchar_t tempDir[MAX_PATH], logRoot[MAX_PATH], logMid[MAX_PATH], logDir[MAX_PATH], logFile[MAX_PATH],
+        oldLogFile[MAX_PATH];
+    GetTempPathW(MAX_PATH, tempDir);
+    swprintf_s(logRoot, L"%sMicPadApoHarness_%lu", tempDir, GetCurrentProcessId());
+    swprintf_s(logMid, L"%s\\MicPad", logRoot);
+    swprintf_s(logDir, L"%s\\apo", logMid);
+    swprintf_s(logFile, L"%s\\apo.log", logDir);
+    swprintf_s(oldLogFile, L"%s\\apo.old.log", logDir);
+    CreateDirectoryW(logRoot, nullptr);
+    CreateDirectoryW(logMid, nullptr);
+    CreateDirectoryW(logDir, nullptr);
+    SetEnvironmentVariableW(L"ProgramData", logRoot);
+
     HMODULE dll = LoadLibraryW(argv[1]);
     if (!dll) {
         printf("cannot load %ls (%lu)\n", argv[1], GetLastError());
@@ -203,6 +218,53 @@ int wmain(int argc, wchar_t** argv) {
     IUnknown* bogus = nullptr;
     CHECK(getClassObject(GUID_NULL, __uuidof(IClassFactory), reinterpret_cast<void**>(&bogus)) ==
               CLASS_E_CLASSNOTAVAILABLE, "unknown CLSID rejected");
+
+    // The log is rotated at 1 MB by renaming it. A reader that holds the file without delete
+    // sharing makes the rename fail; the line must still be written, not dropped.
+    printf("[log: full file held open by a reader]\n");
+    {
+        auto fileSize = [](const wchar_t* path) -> LONGLONG {
+            WIN32_FILE_ATTRIBUTE_DATA d{};
+            if (!GetFileAttributesExW(path, GetFileExInfoStandard, &d)) return -1;
+            return (static_cast<LONGLONG>(d.nFileSizeHigh) << 32) | d.nFileSizeLow;
+        };
+        auto logLine = [&]() {  // an unknown CLSID is logged every time
+            IUnknown* none = nullptr;
+            getClassObject(GUID_NULL, __uuidof(IClassFactory), reinterpret_cast<void**>(&none));
+        };
+        CHECK(fileSize(logFile) > 0, "the effect logs into the private folder (%lld bytes)", fileSize(logFile));
+        HANDLE fill = CreateFileW(logFile, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_ALWAYS, 0, nullptr);
+        std::vector<char> filler(1024 * 1024, 'x');
+        DWORD written = 0;
+        if (fill != INVALID_HANDLE_VALUE) {
+            WriteFile(fill, filler.data(), static_cast<DWORD>(filler.size()), &written, nullptr);
+            CloseHandle(fill);
+        }
+        const LONGLONG full = fileSize(logFile);
+        HANDLE reader =
+            CreateFileW(logFile, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        logLine();
+        const LONGLONG held = fileSize(logFile);
+        CHECK(reader != INVALID_HANDLE_VALUE && full > 1024 * 1024 && held > full,
+              "line written while the rename is blocked (%lld -> %lld bytes)", full, held);
+        // Blocked for good (a reader that never lets go): the file stops growing at 4 MB.
+        fill = CreateFileW(logFile, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+        if (fill != INVALID_HANDLE_VALUE) {
+            for (int i = 0; i < 3; ++i) WriteFile(fill, filler.data(), static_cast<DWORD>(filler.size()), &written, nullptr);
+            CloseHandle(fill);
+        }
+        const LONGLONG capped = fileSize(logFile);
+        logLine();
+        CHECK(capped >= 4 * 1024 * 1024 && fileSize(logFile) == capped,
+              "stops growing at 4 MB while the rename stays blocked (%lld -> %lld bytes)", capped, fileSize(logFile));
+        if (reader != INVALID_HANDLE_VALUE) CloseHandle(reader);
+        logLine();
+        CHECK(fileSize(oldLogFile) == capped && fileSize(logFile) > 0 && fileSize(logFile) < 4096,
+              "rotated once the reader is gone (apo.old.log %lld, apo.log %lld bytes)", fileSize(oldLogFile),
+              fileSize(logFile));
+    }
 
     // audiodg creates APOs as COM aggregates: CreateInstance(outer, IID_IUnknown), then it
     // reaches every interface through the outer object.
@@ -462,18 +524,37 @@ int wmain(int argc, wchar_t** argv) {
     for (UINT32 i = 0; i < blockFrames; ++i) same &= outBuf[i] == inBuf[i];
     CHECK(same && h->slots[usedSlot].mixing == 0, "stale heartbeat -> voice only");
 
-    printf("[limiter]\n");
+    // The app is open but nothing plays: the ring is silence and the voice passes bit-exact,
+    // loud peaks included (the limiter is for the sum of voice and sounds).
+    printf("[app connected, no sound playing]\n");
     app.amp = 0.0f;
-    for (int i = 0; i < 20; ++i) {  // let the cursor reach the silent part of the ring
+    for (int i = 0; i < 40; ++i) {  // the cursor reaches the silent part, the limiter's hold runs out
         app.Write(480);
         fillVoice(0.0f);
         rt->APOProcess(1, &ppIn, 1, &ppOut);
     }
+    auto loudVoice = [&]() {
+        for (UINT32 i = 0; i < blockFrames; ++i) inBuf[i] = -2.0f + 4.0f * static_cast<float>(i) / (blockFrames - 1);
+        inBuf[0] = std::numeric_limits<float>::quiet_NaN();
+        inBuf[1] = std::numeric_limits<float>::infinity();
+        inBuf[2] = -std::numeric_limits<float>::infinity();
+    };
     app.Write(480);
-    for (UINT32 i = 0; i < blockFrames; ++i) inBuf[i] = -2.0f + 4.0f * static_cast<float>(i) / (blockFrames - 1);
-    inBuf[0] = std::numeric_limits<float>::quiet_NaN();
-    inBuf[1] = std::numeric_limits<float>::infinity();
-    inBuf[2] = -std::numeric_limits<float>::infinity();
+    loudVoice();
+    rt->APOProcess(1, &ppIn, 1, &ppOut);
+    CHECK(std::memcmp(outBuf.data(), inBuf.data(), blockFrames * sizeof(float)) == 0 && h->slots[usedSlot].mixing == 1,
+          "voice bit-exact above the knee too while the ring is silent");
+
+    // A sound that cancels out in a mono microphone (left = -right): the ring is not silent,
+    // so the limiter runs, and what it does to the voice alone can be measured.
+    printf("[limiter]\n");
+    for (int i = 0; i < 20; ++i) {
+        app.WriteRaw(0.25f, 480);
+        fillVoice(0.0f);
+        rt->APOProcess(1, &ppIn, 1, &ppOut);
+    }
+    app.WriteRaw(0.25f, 480);
+    loudVoice();
     rt->APOProcess(1, &ppIn, 1, &ppOut);
     bool exactBelowKnee = true, boundedAbove = true, monotonic = true;
     for (UINT32 i = 3; i < blockFrames; ++i) {
@@ -486,6 +567,27 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(boundedAbove && monotonic, "soft knee above 0.8, never beyond 1.0, monotonic");
     CHECK(outBuf[0] == 0.0f && outBuf[1] == 1.0f && outBuf[2] == -1.0f, "NaN -> 0, +Inf -> 1, -Inf -> -1 (%g %g %g)",
           outBuf[0], outBuf[1], outBuf[2]);
+
+    // A loud, steady voice (0.95) while a sound plays and then stops: the limiter must let go
+    // without a step between blocks (0.95 limited is ~0.886), and give the voice back bit-exact.
+    printf("[limiter release]\n");
+    {
+        float prev = 0.0f, maxStep = 0.0f;
+        bool first = true;
+        for (int b = 0; b < 60; ++b) {
+            app.WriteRaw(b < 10 ? 0.25f : 0.0f, 480);  // cancels out in mono: only the limiter shows
+            for (auto& v : inBuf) v = 0.95f;
+            rt->APOProcess(1, &ppIn, 1, &ppOut);
+            for (UINT32 i = 0; i < blockFrames; ++i) {
+                if (!first) maxStep = (std::max)(maxStep, std::fabs(outBuf[i] - prev));
+                prev = outBuf[i];
+                first = false;
+            }
+        }
+        CHECK(maxStep < 0.001f, "no step when the limiter lets go (largest step %.4f)", maxStep);
+        CHECK(outBuf[0] == 0.95f && outBuf[blockFrames - 1] == 0.95f, "voice bit-exact again after the hold (%.4f)",
+              outBuf[blockFrames - 1]);
+    }
 
     printf("[clipping]\n");
     app.amp = 1.0f;
@@ -626,7 +728,7 @@ int wmain(int argc, wchar_t** argv) {
         app.Write(4800);  // 100 ms of silence...
         app.amp = 0.5f;
         app.freq = 600.0;
-        app.phase = 0.0;  // the new sound starts from zero, like a real clip
+        app.phase = 0.0;  // the app ramps in what follows a lead-in (MicRingWriter.FadeInFrames)
         app.Write(480);   // ...then new audio, in one go
         int lagBlock = -1;
         LONG64 lag = 0;
@@ -648,6 +750,31 @@ int wmain(int argc, wchar_t** argv) {
         CHECK(std::fabs(st.rms - 0.5 / std::sqrt(2.0)) < 0.02 && std::fabs(st.freq - 600.0) < 10.0,
               "new audio plays at full level (rms %.4f, %.1f Hz)", st.rms, st.freq);
         app.freq = 1000.0;
+        r.Destroy();
+    }
+
+    // ---- Overflow: the ring gets far ahead of the cursor (engine stalled, second writer) ----
+    printf("[overflow: the writer runs away from the cursor]\n");
+    {
+        Rig r;
+        CHECK(r.Create(factory, h, 2, 48000.0f), "48 kHz stereo instance");
+        app.freq = 1000.0;
+        app.amp = 0.5f;
+        app.Write(4800);
+        for (int b = 0; b < 50; ++b) {
+            app.Write(480);
+            r.Voice(0.0f);
+            r.Process();
+        }
+        const LONG u0 = r.Underruns(h);
+        bool sane = true;
+        for (int b = 0; b < 100; ++b) {  // twice real time: the lead passes the 250 ms limit every ~20 blocks
+            app.Write(960);
+            r.Process();
+            sane &= r.OutputSane();
+        }
+        CHECK(sane && r.Underruns(h) - u0 >= 2, "every repositioning of the cursor is counted (%ld in 1 s)",
+              r.Underruns(h) - u0);
         r.Destroy();
     }
 
@@ -874,6 +1001,11 @@ int wmain(int argc, wchar_t** argv) {
 
     UnmapViewOfFile(h);
     CloseHandle(section);
+    DeleteFileW(logFile);
+    DeleteFileW(oldLogFile);
+    RemoveDirectoryW(logDir);
+    RemoveDirectoryW(logMid);
+    RemoveDirectoryW(logRoot);
     printf("\n%s (%d failure%s)\n", g_failures ? "FAILED" : "ALL PASSED", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

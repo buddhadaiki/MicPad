@@ -1,7 +1,9 @@
 ﻿# Teste no microfone de verdade: o MicPad toca um tom de 440 Hz (2 s, amplitude 0,5) e três
-# gravações do microfone, feitas ao mesmo tempo, conferem onde ele chegou:
-#   other (normal) e comms -> o tom TEM que aparecer: a440 ~ 0,50 por ~2 s
-#   raw                    -> o tom NÃO pode aparecer (é de onde o "Ouvir meu mic" lê a voz)
+# gravações do microfone, feitas ao mesmo tempo, conferem onde ele chegou. O tom TEM que
+# aparecer nas três, com a440 ~ 0,50 por ~2 s:
+#   other (normal) e comms -> o que Discord, OBS e jogos usam
+#   raw                    -> o que os navegadores (Chromium) usam; o efeito de modo das versões
+#                             1.0.x ficava de fora deste, e por isso o MicPad é efeito de endpoint
 #
 # Uso:  .\tools\test-real-mic.ps1 [-Mic <id do microfone>] [-Exe <MicPad.exe>]
 #
@@ -22,8 +24,8 @@ $probeDir = Join-Path $PSScriptRoot 'out\MicProbe'
 $probe = Join-Path $probeDir 'MicProbe.exe'
 
 if (-not $Mic) {
-    $userLib = Join-Path $env:APPDATA 'MicPad\library.json'
-    if (Test-Path $userLib) { $Mic = (Get-Content $userLib -Raw | ConvertFrom-Json).MicDeviceId }
+    . (Join-Path $PSScriptRoot 'Get-MicPadMic.ps1')
+    $Mic = Get-MicPadMic
     if (-not $Mic) { throw 'Passe -Mic <id do microfone> (não achei MicDeviceId em %APPDATA%\MicPad\library.json).' }
 }
 if (-not (Test-Path $Exe)) { throw "Não achei $Exe. Rode .\build.ps1 antes." }
@@ -123,9 +125,8 @@ foreach ($m in $modes) {
         $num = 0.0
         if ([double]::TryParse($val, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$num)) { $r[$key] = $num }
     }
-    $ok = if ($m -eq 'raw') { $r.a440_max -lt 0.05 }
-          else { $r.a440_max -gt 0.4 -and $r.a440_max -lt 0.6 -and $r.segundos_com_tom -ge 1.75 -and $r.segundos_com_tom -le 2.5 }
-    $expect = if ($m -eq 'raw') { 'sem tom' } else { 'tom ~0,50 por ~2 s' }
+    $ok = $r.a440_max -gt 0.4 -and $r.a440_max -lt 0.6 -and $r.segundos_com_tom -ge 1.75 -and $r.segundos_com_tom -le 2.5
+    $expect = 'tom ~0,50 por ~2 s'
     Write-Host ("[{0,-5}] {1}  a440_max={2:F4} segundos_com_tom={3:F2} rms_total={4:F4}  (esperado: {5})" -f `
         $m, $(if ($ok) { 'PASSOU' } else { 'FALHOU' }), $r.a440_max, $r.segundos_com_tom, $r.rms_total, $expect)
     if (-not $ok) { $failed = $true }

@@ -60,21 +60,23 @@
   #endif
   #define MyAppName "MicPad Teste"
   #define HelperMutex "Global\MicPadInstallerTeste"
+  #define AppGuid "0E9C4C7B-2D7F-4C11-9A43-7A1F5E0B6D21"
 #else
   #define MyAppName "MicPad"
   #define HelperMutex "Global\MicPadInstaller"
+  #define AppGuid "6F3A1C52-9B7E-4D0A-8E21-5C4B7A9D3F10"
 #endif
 
 [Setup]
 #ifdef TestBuild
-AppId={{0E9C4C7B-2D7F-4C11-9A43-7A1F5E0B6D21}
+AppId={{{#AppGuid}}
 PrivilegesRequired=lowest
 DefaultDirName={#TestDir}\MicPad
 OutputBaseFilename=MicPad-Setup-Teste-{#AppVersion}
 SetupMutex=MicPadSetupTeste
 #else
 ; Fixo para sempre: é por ele que o Windows e as próximas versões acham esta instalação.
-AppId={{6F3A1C52-9B7E-4D0A-8E21-5C4B7A9D3F10}
+AppId={{{#AppGuid}}
 PrivilegesRequired=admin
 DefaultDirName={autopf}\MicPad
 OutputBaseFilename=MicPad-Setup-{#AppVersion}
@@ -107,6 +109,9 @@ Compression=lzma2/max
 SolidCompression=yes
 OutputDir={#OutputDir}
 SetupLogging=yes
+; O desinstalador também: quando ele se recusa a seguir (efeito que não saiu do microfone), o
+; motivo fica num "Uninstall Log" em %TEMP%, e não só no install.log do modo auxiliar.
+UninstallLogging=yes
 ; O PrepareToInstall já fecha o MicPad do jeito certo; o Restart Manager fica só de reserva e
 ; nunca reabre nada (reaberto pelo Setup, o app rodaria como administrador).
 CloseApplications=yes
@@ -124,6 +129,12 @@ Name: "updateeffect"; Description: "Atualizar o efeito no microfone (o som do PC
 #ifndef TestBuild
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 #endif
+
+[InstallDelete]
+; O [Files] só copia por cima. O runtime .NET embutido traz um arquivo com a versão no nome, e
+; cada atualização do .NET deixaria o da versão anterior para trás. Só padrões conhecidos aqui:
+; nunca "*.dll" na raiz, que levaria junto a DLL registrada do efeito ({app}\MicPadApo.dll).
+Type: files; Name: "{app}\mscordaccore_*.dll"
 
 [Files]
 ; Tudo do app publicado, com subpastas. "\MicPadApo.dll" (só a da raiz) fica de fora por garantia:
@@ -153,6 +164,36 @@ const
 var
   EffectUpdateChecked: Boolean;
   EffectUpdateOffered: Boolean;
+
+{ ---------- Versão instalada ---------- }
+
+{ Recusa instalar uma versão mais velha por cima de uma mais nova. Cada versão sabe onde ela
+  mesma põe o efeito no microfone, não onde as seguintes põem: a 1.0.x, por exemplo, não vê o
+  MicPad na lista de efeitos de endpoint (1.1) e o poria também na de modo, somando os sons em
+  dobro. Para voltar de versão: desinstalar primeiro (o que tira o efeito) e então instalar. }
+function InitializeSetup: Boolean;
+var
+  Installed: String;
+  InstalledVer, ThisVer: Int64;
+begin
+  Result := True;
+  if not RegQueryStringValue(HKA, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#AppGuid}}_is1',
+                             'DisplayVersion', Installed) then
+    Exit;
+  if not StrToVersion(Installed, InstalledVer) or not StrToVersion('{#AppVersion}', ThisVer) then
+  begin
+    Log('Versão instalada ilegível: "' + Installed + '"; a instalação segue.');
+    Exit;
+  end;
+  if ComparePackedVersion(InstalledVer, ThisVer) > 0 then
+  begin
+    Log('A versão instalada (' + Installed + ') é mais nova que esta ({#AppVersion}); nada foi feito.');
+    SuppressibleMsgBox('O {#MyAppName} ' + Installed + ' já está instalado, e ele é mais novo que este instalador ({#AppVersion}).' + #13#10#13#10 +
+                       'Para voltar a esta versão, desinstale o {#MyAppName} primeiro (o que tira o efeito do microfone) e então rode este instalador.',
+                       mbError, MB_OK, IDOK);
+    Result := False;
+  end;
+end;
 
 { ---------- Efeito no microfone ---------- }
 
@@ -185,6 +226,20 @@ begin
     Log('Efeito instalado; DLL registrada: ' + Path)
   else
     Log('Efeito não instalado.');
+end;
+
+{ O CLSID do efeito continua registrado, ainda que a DLL tenha sumido (apagada à mão, antivírus).
+  O MicPad pode continuar na lista de efeitos do mic: a desinstalação precisa do --uninstall
+  para limpar o registro e a lista. }
+function EffectRegistered: Boolean;
+begin
+#ifdef TestBuild
+  Result := Trim('{#TestRegisteredDll}') <> '';
+#else
+  Result := RegKeyExists(HKLM64, EffectClsidKey);
+#endif
+  if Result then
+    Log('O CLSID do efeito está registrado.');
 end;
 
 { Check da tarefa "updateeffect". Calculado uma vez só. }
@@ -337,7 +392,14 @@ end;
 
 { ---------- Instalação ---------- }
 
-procedure InitializeWizard;
+var
+  TasksPreset: Boolean;
+
+{ Marca as tarefas que não podem herdar o "desmarcado" de uma instalação anterior. Só funciona
+  com a página de tarefas já montada: chamado no InitializeWizard, o Inno aplicava depois o
+  UsePreviousTasks por cima e a marcação se perdia (medido: uma instalação com
+  /MERGETASKS="!updateeffect" fazia todas as seguintes pularem a troca do efeito, em silêncio). }
+procedure PresetTasks;
 var
   Tail: String;
 begin
@@ -355,6 +417,16 @@ begin
     WizardSelectTasks('desktopicon');
   end;
 #endif
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  { Uma vez só: voltar à página não pode desfazer o que o usuário desmarcou nela. }
+  if (CurPageID = wpSelectTasks) and not TasksPreset then
+  begin
+    TasksPreset := True;
+    PresetTasks;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -472,7 +544,7 @@ begin
           FailUninstall('O MicPad está instalando ou removendo o efeito do microfone agora e não terminou a tempo. ' +
                         'Nada foi removido. Espere alguns instantes e tente desinstalar de novo.');
         CloseMicPad;
-        if EffectInstalled then
+        if EffectInstalled or EffectRegistered then
         begin
           if not FileExists(ExpandConstant('{app}\MicPad.exe')) then
             FailUninstall('O efeito do MicPad está instalado no microfone, mas não achei o MicPad.exe para tirá-lo. ' +

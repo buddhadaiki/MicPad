@@ -1,4 +1,4 @@
-// MicPad APO: a capture effect (registered as a mode effect, MFX) that adds the sounds
+// MicPad APO: a capture effect (registered as an endpoint effect, EFX) that adds the sounds
 // published by the MicPad app (shared-memory ring buffer, 48 kHz stereo float) to the
 // microphone signal.
 //
@@ -48,10 +48,13 @@ static volatile LONG g_serverLocks = 0;
 // Diagnostics: debug output plus %ProgramData%\MicPad\apo\apo.log (the installer creates that
 // folder writable by LocalService). Never called from APOProcess. At most kLogLinesPerWindow
 // lines every kLogWindowMs (audiodg lives for days, the log must not go mute for good), and
-// the file is rotated to apo.old.log when it reaches kMaxLogBytes.
+// the file is rotated to apo.old.log when it reaches kMaxLogBytes. While the rotation cannot
+// happen (a reader holds one of the files without delete sharing) the lines still go to
+// apo.log, up to kMaxLogBytes * kLogOverflowFactor.
 static const LONG kLogLinesPerWindow = 100;
 static const ULONGLONG kLogWindowMs = 10 * 60 * 1000;
 static const LONGLONG kMaxLogBytes = 1024 * 1024;
+static const LONGLONG kLogOverflowFactor = 4;
 static SRWLOCK g_logLock = SRWLOCK_INIT;
 static ULONGLONG g_logWindowStart = 0;  // all three guarded by g_logLock
 static LONG g_logLines = 0;
@@ -95,7 +98,8 @@ static void AppendToLogFile(const wchar_t* line) {
     if (size.QuadPart >= kMaxLogBytes) {
         CloseHandle(f);
         wchar_t old[MAX_PATH];
-        if (!LogPath(old, L"apo.old.log") || !MoveFileExW(path, old, MOVEFILE_REPLACE_EXISTING)) return;
+        const bool rotated = LogPath(old, L"apo.old.log") && MoveFileExW(path, old, MOVEFILE_REPLACE_EXISTING);
+        if (!rotated && size.QuadPart >= kMaxLogBytes * kLogOverflowFactor) return;
         f = OpenLogFile(path);
         if (f == INVALID_HANDLE_VALUE) return;
     }
@@ -202,6 +206,8 @@ static const double kMaxLead = MICPAD_RATE * 0.25;      // more than this: overf
 static const LONG64 kMaxWriteFrame = 1LL << 62;         // millions of years at 48 kHz: garbage
 static const LONG64 kHeartbeatSkewMs = 50;              // tolerated app heartbeat in the future
 static const float kLimiterKnee = 0.8f;
+static const double kLimiterHoldSeconds = 0.2;  // limiter stays on this long after the last sound
+static const double kLimiterRampSeconds = 0.01; // and fades in and out over this, never in a step
 
 // Turns on flush-to-zero and denormals-are-zero for the scope; restores MXCSR on exit.
 class DenormalGuard {
@@ -439,7 +445,8 @@ public:
             canMix = age >= -kHeartbeatSkewMs && age < MICPAD_APP_TIMEOUT_MS;
         }
 
-        // The voice always passes unchanged.
+        // The voice always passes unchanged; only a block a sound was added to goes through
+        // the limiter (MixRing).
         if (inSilent) {
             std::memset(dst, 0, samples * sizeof(float));
         } else if (dst != src) {
@@ -447,12 +454,14 @@ public:
         }
 
         bool mixed = false;
+        bool audible = false;
         if (h && frames > 0) {
-            mixed = MixRing(h, dst, frames, ch, canMix);
+            mixed = MixRing(h, dst, frames, ch, canMix, audible);
             if (mixed) m_framesMixed += frames;
         } else if (!h) {
             StopMixing();
         }
+        Limit(dst, frames, ch, audible);
         m_framesTotal += frames;
 
         out->u32ValidFrameCount = frames;
@@ -672,7 +681,45 @@ private:
     //
     // Whatever the shared memory holds, every read is masked into the ring and stays
     // strictly before the writeFrame loaded at the start of the block.
-    bool MixRing(MicPadHeader* h, float* dst, UINT32 frames, UINT32 ch, bool want) {
+    // The limiter is for the sum of voice and sounds. It turns on with a block that carried
+    // something other than silence from the ring (`audible`), stays on for kLimiterHoldSeconds
+    // after the last one, and fades between the dry and the limited voice over
+    // kLimiterRampSeconds, so a loud voice never jumps when a sound starts or stops. With the app
+    // open and nothing playing it is off, and the voice stays bit-exact as with the app closed.
+    void Limit(float* dst, UINT32 frames, UINT32 ch, bool audible) {
+        if (audible) m_limitHold = static_cast<UINT32>(kLimiterHoldSeconds * m_rate);
+        if (!audible && m_limitHold == 0 && m_limitMix <= 0.0f) return;
+        const float step = static_cast<float>(1.0 / (kLimiterRampSeconds * m_rate));
+        float mix = m_limitMix;
+        for (UINT32 i = 0; i < frames; ++i) {
+            const bool on = audible || m_limitHold > 0;
+            if (!audible && m_limitHold > 0) --m_limitHold;
+            if (on) {
+                mix += step;
+                if (mix > 1.0f) mix = 1.0f;
+            } else {
+                mix -= step;
+                if (mix < 0.0f) mix = 0.0f;
+            }
+            if (mix <= 0.0f) continue;
+            float* f = dst + static_cast<size_t>(i) * ch;
+            for (UINT32 c = 0; c < ch; ++c) {
+                const float x = f[c];
+                const float y = SoftLimit(x);
+                // Below the knee y == x, so the blend is bit-exact there; NaN/Inf take y. While
+                // fading in, the blend is also kept within [-1, 1] (continuous in x).
+                if (mix >= 1.0f || !std::isfinite(x)) {
+                    f[c] = y;
+                } else {
+                    const float b = x + mix * (y - x);
+                    f[c] = b > 1.0f ? 1.0f : (b < -1.0f ? -1.0f : b);
+                }
+            }
+        }
+        m_limitMix = mix;
+    }
+
+    bool MixRing(MicPadHeader* h, float* dst, UINT32 frames, UINT32 ch, bool want, bool& audible) {
         const LONG64 w = AtomicLoad64(&h->writeFrame);
         if (w < 0 || w > kMaxWriteFrame) {
             StopMixing();
@@ -688,12 +735,13 @@ private:
         double lead = 0.0;
         if (m_synced) {
             lead = static_cast<double>(w - m_posInt) - m_posFrac;  // m_posInt <= w here: no overflow
-            if (lead < 0.0 || lead > MICPAD_RING_FRAMES / 2) {
-                // The writer went backwards or lapped the cursor: the audio at the cursor is
-                // gone, there is nothing valid to fade out with.
+            // Lost: the writer went backwards or lapped the cursor, so the audio at the cursor
+            // is gone and there is nothing valid to fade out with. Otherwise the cursor is
+            // dropped or repositioned once the mix is inaudible.
+            const bool lost = lead < 0.0 || lead > MICPAD_RING_FRAMES / 2;
+            if (lost || (m_gain <= 0.0f && (!want || lead > kMaxLead))) {
                 StopMixing();
-            } else if (m_gain <= 0.0f && (!want || lead > kMaxLead)) {
-                StopMixing();  // inaudible: free to drop the cursor or reposition it
+                if (want) ++m_underruns;  // repositioned below: the audio in between is skipped
             }
         }
         if (!m_synced) {
@@ -763,6 +811,7 @@ private:
             const float l = gain * CleanSample(Hermite(ring[im1], ring[i0], ring[i1], ring[i2], t));
             const float r =
                 gain * CleanSample(Hermite(ring[im1 + 1], ring[i0 + 1], ring[i1 + 1], ring[i2 + 1], t));
+            if (l != 0.0f || r != 0.0f) audible = true;
             float* f = dst + static_cast<size_t>(i) * ch;
             if (ch == 1) {
                 f[0] += 0.5f * (l + r);
@@ -783,12 +832,7 @@ private:
         m_posInt = pi;
         m_posFrac = pf;
         m_gain = gain;
-
-        if (mixed) {
-            const size_t samples = static_cast<size_t>(frames) * ch;
-            for (size_t i = 0; i < samples; ++i) dst[i] = SoftLimit(dst[i]);
-        }
-        return mixed;
+        return mixed;  // the limiter runs after this, in Limit
     }
 
     class InnerUnknown final : public IUnknown {
@@ -820,6 +864,8 @@ private:
     bool m_synced = false;   // the cursor is positioned
     bool m_priming = false;  // underflow: waiting for the writer, cursor held
     float m_gain = 0.0f;     // ring mix gain, ramps between 0 and 1
+    float m_limitMix = 0.0f; // 0 = dry voice, 1 = limited (Limit)
+    UINT32 m_limitHold = 0;  // frames the limiter stays on after the last audible block
     LONG64 m_posInt = 0;
     double m_posFrac = 0.0;
     LONG m_underruns = 0;

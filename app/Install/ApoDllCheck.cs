@@ -51,8 +51,21 @@ public static class ApoDllCheck
     /// <summary>Same bytes (SHA-256). Opens with full sharing: audiodg may have the DLL loaded.</summary>
     public static bool SameContent(string a, string b) => Hash(a).AsSpan().SequenceEqual(Hash(b));
 
-    public static bool SamePath(string a, string b) =>
-        string.Equals(Normalize(a), Normalize(b), StringComparison.OrdinalIgnoreCase);
+    /// <summary>
+    /// Same file name, whatever the letter case, quotes or environment variables. Text that is
+    /// not a path (empty: an InprocServer32 key without its value) is no path's equal.
+    /// </summary>
+    public static bool SamePath(string a, string b)
+    {
+        try
+        {
+            return string.Equals(Normalize(a), Normalize(b), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
 
     private static string Normalize(string path) =>
         Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"')))

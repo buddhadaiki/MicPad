@@ -23,19 +23,28 @@ internal static class LibraryStoreTests
             check(File.ReadAllText(file).Contains("Dois") && File.ReadAllText(backup).Contains("Um"), "library.json is new, .bak is the previous save");
             check(!File.Exists(file + ".tmp"), "no .tmp left behind");
 
+            var normal = LibraryStore.Load(out string? notice);
+            check(normal.Folders[0].Name == "Dois" && notice == null, "a good file loads without any notice");
+
             Console.WriteLine("[library store: truncated file]");
             string good = File.ReadAllText(file);
             File.WriteAllText(file, good[..(good.Length / 2)]);
-            var loaded = LibraryStore.Load();
+            var loaded = LibraryStore.Load(out notice);
             check(loaded.Folders.Count == 1 && loaded.Folders[0].Name == "Um", "recovered from library.json.bak");
-            check(Directory.EnumerateFiles(dir, "library.json.corrompido-*").Any(f => File.ReadAllText(f) == good[..(good.Length / 2)]),
-                "broken file kept under another name");
+            string? setAside = Directory.EnumerateFiles(dir, "library.json.corrompido-*").FirstOrDefault();
+            check(setAside != null && File.ReadAllText(setAside) == good[..(good.Length / 2)], "broken file kept under another name");
+            // The user has to know: the last change before the damage is not in the backup.
+            check(notice != null && notice.Contains("cópia de segurança") && setAside != null && notice.Contains(setAside),
+                $"the user is told it came from the backup, and where the broken file is ({notice})");
 
             Fresh(dir);
             File.WriteAllText(file, good[..(good.Length / 2)]);
-            loaded = LibraryStore.Load();
+            loaded = LibraryStore.Load(out notice);
             check(loaded.Folders.Count == 3 && loaded.Folders.All(f => f.Sounds.Count == 0), "no backup: default library");
-            check(Directory.EnumerateFiles(dir, "library.json.corrompido-*").Any(), "broken file kept even without a backup");
+            setAside = Directory.EnumerateFiles(dir, "library.json.corrompido-*").FirstOrDefault();
+            check(setAside != null, "broken file kept even without a backup");
+            check(notice != null && notice.Contains("padrão") && setAside != null && notice.Contains(setAside),
+                $"the user is told the library started over, and where the old file is ({notice})");
 
             Console.WriteLine("[library store: nulls in valid JSON]");
             Fresh(dir);

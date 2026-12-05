@@ -17,9 +17,9 @@ para configurar.
 - Toca no microfone de verdade: sem VB-Cable, sem microfone virtual
 - Volume separado para quem te ouve (**No mic**) e para você (**No fone**)
 - **Ouvir meu mic**: retorno da sua voz no fone
-- Pastas, arrastar e soltar arquivos ou pastas inteiras (mp3, wav, m4a, flac, wma, ogg…)
+- Pastas, arrastar e soltar arquivos ou pastas inteiras (mp3, wav, m4a, aac, flac, wma, aiff; ogg e opus ainda não)
 - Guarda uma cópia de cada som, então você pode apagar ou mover os originais
-- Mostra se o efeito está ativo e quantos programas estão ouvindo o microfone
+- Mostra se o efeito está ativo e se algum programa está usando o microfone
 
 ## Como funciona
 
@@ -88,7 +88,7 @@ O ponto ao lado do status:
 
 | Cor      | Significado                                                         |
 |----------|---------------------------------------------------------------------|
-| Verde    | Efeito ativo, com quantos programas estão ouvindo o microfone       |
+| Verde    | Efeito ativo: algum programa está usando o microfone                |
 | Cinza    | Efeito instalado, mas nenhum programa está usando o microfone agora |
 | Vermelho | Efeito não instalado neste microfone                                |
 
@@ -111,11 +111,21 @@ Dicas:
 
 ## Solução de problemas
 
-- **Status vermelho**: o efeito não está instalado nesse microfone. Atualizar o driver do
-  microfone pode apagar o registro do efeito; é só instalar de novo.
-- **Um programa não recebe os sons**: programas que abrem o microfone em modo *raw* ou
-  exclusivo pulam os efeitos do Windows. Discord, Teams, Zoom, OBS e a maioria dos jogos usam
-  o modo normal.
+- **Status vermelho, "Efeito não instalado neste microfone"**: atualizar o driver do microfone
+  pode apagar o registro do efeito; é só instalar de novo.
+- **Status vermelho, "Efeito parado: o Windows está usando “Voice Clarity”"**: nas
+  Configurações do Windows, em Sistema > Som > propriedades do microfone, a opção
+  **Aprimoramentos de áudio** está num pacote de efeitos do Windows. Com ele, o Windows deixa
+  de fora os efeitos do dispositivo, o MicPad entre eles, sem nenhum erro. O botão **Abrir
+  configurações** leva até essa página; escolha **Efeitos Padrão do Dispositivo** e o MicPad
+  volta na hora. O MicPad não muda essa opção por você.
+- **O status pede "atualize o efeito" / "atualize para funcionar em navegadores"**: o efeito
+  está no microfone do jeito que as versões 1.0.x instalavam (efeito de modo). Assim ele fica
+  de fora dos programas que abrem o microfone em modo *raw*, que é o caso dos navegadores
+  (WhatsApp Web, Meet, Discord no navegador) e de apps feitos com Electron. O botão
+  **Atualizar efeito** instala de novo no microfone, na posição que entra em todos.
+- **Um programa não recebe os sons**: programas que abrem o microfone em modo exclusivo pulam
+  os efeitos do Windows. Confira também se o programa está usando o microfone certo.
 - **O microfone parou de funcionar**: remova o efeito pelo menu **⋯** e confira os logs:
   - instalação do efeito: `C:\ProgramData\MicPad\install.log`
   - efeito: `C:\ProgramData\MicPad\apo\apo.log`
@@ -124,8 +134,9 @@ Dicas:
   está em `C:\ProgramData\MicPad\install.log`.
 - **A desinstalação parou dizendo que não conseguiu tirar o efeito**: nada foi removido. Abra o
   MicPad, use **⋯** > **Remover efeito do microfone** e desinstale de novo.
-- **Log do instalador**: o instalador e o desinstalador gravam `Setup Log <data>.txt` na pasta
-  `%TEMP%`. Para escolher o arquivo: `MicPad-Setup-<versão>.exe /LOG="C:\caminho\setup.txt"`.
+- **Log do instalador**: o instalador grava `Setup Log <data>.txt` e o desinstalador (também
+  quando chamado pelas Configurações do Windows) grava `Uninstall Log <data>.txt`, os dois na
+  pasta `%TEMP%`. Para escolher o arquivo: `MicPad-Setup-<versão>.exe /LOG="C:\caminho\setup.txt"`.
 - **Instalação sem perguntas** (várias máquinas, scripts): `/SILENT` ou `/VERYSILENT`, mais
   `/SUPPRESSMSGBOXES` para não mostrar nem os avisos. `/MERGETASKS="desktopicon"` cria o atalho
   na Área de Trabalho; `/MERGETASKS="!updateeffect"` não atualiza o efeito. O desinstalador
@@ -169,8 +180,13 @@ assinado digitalmente.
 
 ### Detalhes técnicos
 
-- O efeito é registrado como **efeito de modo** (MFX) nos modos padrão, fala e comunicação.
-  O modo *raw* fica sem os sons; é dele que o **Ouvir meu mic** lê a sua voz.
+- O efeito é registrado como **efeito de endpoint** (EFX): uma instância para o microfone,
+  antes de o Windows separar o áudio por modo, então ele entra em todo stream, inclusive em
+  modo *raw* (o que o Chromium usa). As versões 1.0.x registravam como efeito de modo (MFX),
+  que o Windows não cria para streams *raw*; a instalação tira o MicPad dessa lista.
+- O **Ouvir meu mic** também lê em modo *raw*, então os sons já vêm nele: com o retorno
+  ligado, a cópia que iria direto para o fone fica muda, para você não ouvir cada som duas
+  vezes (o volume **No fone** deixa de valer para os sons).
 - App e efeito conversam por um anel em memória compartilhada (`Global\MicPadMixV1`,
   48 kHz estéreo). O efeito converte para a taxa do microfone e corrige a deriva de clock
   entre os dois.

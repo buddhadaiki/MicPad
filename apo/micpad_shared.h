@@ -59,10 +59,12 @@ typedef struct MicPadHeader {
     volatile LONG   ringOffset;       // 20
     volatile LONG64 writeFrame;       // 24  total frames written by the app (monotonic)
     volatile LONG64 appHeartbeatMs;   // 32  GetTickCount64() of the app writer
-    volatile LONG   appProcessId;     // 40
+    volatile LONG   appProcessId;     // 40  the app that writes the ring. One writer at a time: an app
+                                      //     only takes over a writer whose heartbeat stopped.
     volatile LONG   flags;            // 44  reserved
     volatile float  reservedMicGain;  // 48  reserved (was micGain). Ignored by the APO: the voice
-                                      //     always passes unchanged. Initialised to 1.0 for old builds.
+                                      //     always passes unchanged (a block with a sound added goes
+                                      //     through the limiter). Initialised to 1.0 for old builds.
     volatile LONG   reserved[11];     // 52..95
     MicPadSlot      slots[MICPAD_MAX_SLOTS]; // 96..1119
 } MicPadHeader;

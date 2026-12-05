@@ -127,7 +127,7 @@ public partial class MainWindow : Window
         await _vm.InstallAsync();
     }
 
-    // The status bar button: "Instalar no microfone", "Corrigir" or "Atualizar efeito".
+    // The status bar button: "Instalar no microfone", "Corrigir", "Atualizar efeito" or "Abrir configurações".
     private async void InstallButton_Click(object sender, RoutedEventArgs e)
     {
         if (_vm.Busy) return;
@@ -183,7 +183,7 @@ public partial class MainWindow : Window
         Process.Start(new ProcessStartInfo(ApoInstaller.LogPath) { UseShellExecute = true });
     }
 
-    private void DismissToast_Click(object sender, RoutedEventArgs e) => _vm.DismissToast();
+    private void DismissToast_Click(object sender, RoutedEventArgs e) => _vm.CloseToast();
 
     // ---- Folders -------------------------------------------------------------------
 

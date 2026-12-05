@@ -63,23 +63,42 @@ public static class LibraryStore
     /// default library come back. A file that exists but cannot be read throws
     /// <see cref="LibraryUnavailableException"/> and nothing is written.
     /// </summary>
-    public static LibraryData Load()
+    public static LibraryData Load() => Load(out _);
+
+    /// <summary>
+    /// As <see cref="Load()"/>; <paramref name="notice"/> tells the user, in their words, when
+    /// the library did not come from library.json as it was (null when it did).
+    /// </summary>
+    public static LibraryData Load(out string? notice)
     {
+        notice = null;
         string file = FilePath;
         string backup = file + ".bak";
 
         string? text = ReadWithRetry(file);
+        string? setAside = null;
         if (text != null)
         {
             if (TryParse(text) is { } data) return data;
             // Broken file: keep it under another name, so the next save cannot push it
             // over the good backup, then fall back to that backup.
-            SetAside(file);
+            setAside = SetAside(file);
         }
 
+        string? kept = setAside != null ? $" O arquivo danificado foi guardado em {setAside}." : "";
         string? backupText = ReadWithRetry(backup);
-        if (backupText != null && TryParse(backupText) is { } recovered) return recovered;
+        if (backupText != null && TryParse(backupText) is { } recovered)
+        {
+            notice = text != null
+                ? "Sua biblioteca de sons estava danificada e foi recuperada da cópia de segurança " +
+                  "(a gravação anterior: a última mudança pode ter ficado de fora)." + kept
+                : "O arquivo da biblioteca de sons não existia e ela foi recuperada da cópia de segurança.";
+            return recovered;
+        }
 
+        if (text != null)
+            notice = "Sua biblioteca de sons estava danificada e não havia cópia de segurança boa: " +
+                     "o MicPad começou com a biblioteca padrão. Os sons copiados continuam na pasta sons." + kept;
         return new LibraryData
         {
             Folders = { new FolderEntry { Name = "Memes" }, new FolderEntry { Name = "Músicas" }, new FolderEntry { Name = "Efeitos" } },
@@ -165,23 +184,29 @@ public static class LibraryStore
         return data;
     }
 
-    /// <summary>Renames a broken library file to library.json.corrompido-AAAAMMDD-HHMMSS (best effort).</summary>
-    private static void SetAside(string file)
+    /// <summary>
+    /// Renames (or copies) a broken library file to library.json.corrompido-AAAAMMDD-HHMMSS
+    /// (best effort); returns where it went, or null.
+    /// </summary>
+    private static string? SetAside(string file)
     {
         string target = $"{file}.corrompido-{DateTime.Now:yyyyMMdd-HHmmss}";
         try
         {
             File.Move(file, target, overwrite: true);
+            return target;
         }
         catch
         {
             try
             {
                 File.Copy(file, target, overwrite: true);
+                return target;
             }
             catch
             {
                 // The next save still moves it to .bak, so it is not lost.
+                return null;
             }
         }
     }

@@ -16,6 +16,24 @@ public enum StatusKind
     Problem,
 }
 
+/// <summary>What the status bar's action button does.</summary>
+/// <summary>The status bar for one state; <see cref="NeedsInstall"/> shows the action button.</summary>
+internal readonly record struct StatusView(StatusKind Kind, string Text, string? Button = null, StatusAction? ButtonAction = null)
+{
+    public bool NeedsInstall => ButtonAction != null;
+    public StatusAction Action => ButtonAction ?? StatusAction.Install;
+}
+
+public enum StatusAction
+{
+    /// <summary>"--install" on the selected microphone (also what "Corrigir" runs, and "Atualizar efeito" for an old placement).</summary>
+    Install,
+    /// <summary>"--update": swaps the registered effect DLL.</summary>
+    Update,
+    /// <summary>Opens the microphone's page in Windows Settings; nothing is changed for the user.</summary>
+    SoundSettings,
+}
+
 public sealed class MainViewModel : ObservableObject, IDisposable
 {
     private readonly AudioEngine _engine = new();
@@ -47,17 +65,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private StatusKind _statusKind = StatusKind.Idle;
     private bool _needsInstall;
     private string _installButtonText = "Instalar no microfone";
-    private bool _installButtonUpdates; // The action button runs "--update" instead of "--install".
-    private bool _isInstalled;
+    private StatusAction _statusAction; // What the status bar's action button does when it shows.
+    private bool _canRemoveEffect;
     private bool _busy;
     private string _busyText = "";
     private string? _toast;
     private string? _monitorHint;
+    private string? _stickyToast;
 
     public MainViewModel()
     {
         _dispatcher = Dispatcher.CurrentDispatcher;
-        _data = LibraryStore.Load();
+        _data = LibraryStore.Load(out string? loadNotice);
         Folders = new ObservableCollection<FolderViewModel>(_data.Folders.Select(f => new FolderViewModel(f)));
         foreach (var f in Folders)
         foreach (var s in f.Sounds)
@@ -72,7 +91,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _engine.MonitorGain = (float)_data.MonitorVolume;
         _saveTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(600), DispatcherPriority.Background, (_, _) => SaveNow(), _dispatcher);
         _saveTimer.Stop();
-        _toastTimer = new DispatcherTimer(TimeSpan.FromSeconds(7), DispatcherPriority.Background, (_, _) => Toast = null, _dispatcher);
+        _toastTimer = new DispatcherTimer(TimeSpan.FromSeconds(7), DispatcherPriority.Background, (_, _) => DismissToast(), _dispatcher);
         _toastTimer.Stop();
         // Plugging in a headset fires 2-4 device notifications in a row: reload the list once.
         _micReloadTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(300), DispatcherPriority.Background, (_, _) => OnMicDevicesSettled(), _dispatcher);
@@ -94,17 +113,35 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         ReloadMicDevices();
         _engine.Start();
         _monitorEnabled = _data.MonitorEnabled;
-        if (_monitorEnabled) _engine.SetMonitor(true, _selectedMic?.Id);
+        if (_monitorEnabled) ApplyMonitor();
 
         RefreshStatus();
         _statusTimer.Start();
+        // Stays until closed: the user has to see where the damaged library went.
+        if (loadNotice != null) ShowToast(loadNotice, sticky: true);
         _ = StartupAsync();
     }
 
     private async Task StartupAsync()
     {
-        await CopyOldSoundsIntoLibraryAsync();
-        await ProbeAllAsync(_soundsById.Values.ToList());
+        // Two independent steps: a failure in the copy must not leave every sound without its
+        // duration and its "file not found" mark (and nobody awaits this task to report it).
+        try
+        {
+            await CopyOldSoundsIntoLibraryAsync();
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"Não consegui copiar os sons antigos para a biblioteca: {ex.Message}");
+        }
+        try
+        {
+            await ProbeAllAsync(_soundsById.Values.ToList());
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"Não consegui conferir os arquivos dos sons: {ex.Message}");
+        }
     }
 
     /// <summary>Sounds added by older versions point at the original files; copy them in once.</summary>
@@ -115,6 +152,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             .ToList();
         if (pending.Count == 0) return;
         var copies = await Task.Run(() => pending.Select(s => (Sound: s, Copy: TryImport(s.Path, out _))).ToList());
+        using var release = new ReleaseClaims(copies.Select(c => c.Copy));
         int copied = 0;
         foreach (var (sound, copy) in copies)
         {
@@ -153,7 +191,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (value == null || !Set(ref _selectedMic, value)) return;
             _data.MicDeviceId = value.Id;
             ScheduleSave();
-            if (_monitorEnabled) _engine.SetMonitor(true, value.Id);
+            if (_monitorEnabled) ApplyMonitor();
             RefreshStatus();
         }
     }
@@ -201,15 +239,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             if (!Set(ref _monitorEnabled, value)) return;
             _data.MonitorEnabled = value;
-            _engine.SetMonitor(value, _selectedMic?.Id);
+            ApplyMonitor();
             ScheduleSave();
+            RefreshStatus();
         }
     }
 
     public string StatusText { get => _statusText; private set => Set(ref _statusText, value); }
     public StatusKind StatusKind { get => _statusKind; private set => Set(ref _statusKind, value); }
     public bool NeedsInstall { get => _needsInstall; private set => Set(ref _needsInstall, value); }
-    public bool IsInstalled { get => _isInstalled; private set => Set(ref _isInstalled, value); }
+    public bool CanRemoveEffect { get => _canRemoveEffect; private set => Set(ref _canRemoveEffect, value); }
     public string InstallButtonText { get => _installButtonText; private set => Set(ref _installButtonText, value); }
     public bool Busy { get => _busy; private set => Set(ref _busy, value); }
     public string BusyText { get => _busyText; private set => Set(ref _busyText, value); }
@@ -319,11 +358,19 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (fresh.Count == 0) return;
             if (fresh.Count > 5) ShowToast($"Copiando {fresh.Count} sons para a biblioteca…");
 
-            var copies = await Task.Run(() => fresh.Select(f => (Source: f, Copy: TryImport(f, out var err), Error: err)).ToList());
+            // A file that does not open as audio is refused here, instead of becoming a button
+            // that never plays.
+            var copies = await Task.Run(() => fresh.Select(f =>
+                ClipDecoder.CanOpen(f, out var why)
+                    ? (Source: f, Copy: TryImport(f, out var err), Error: err)
+                    : (Source: f, Copy: (string?)null, Error: $"não abre como áudio ({why})")).ToList());
 
             var added = new List<SoundViewModel>();
             var failed = new List<string>();
             HashSet<string>? inTarget = null;
+            // Import claimed each copy against the background recycling; the claim ends once the
+            // copy is in the library (or was not wanted after all).
+            using var release = new ReleaseClaims(copies.Select(c => c.Copy));
             foreach (var (source, copy, error) in copies)
             {
                 if (copy == null)
@@ -348,8 +395,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 added.Add(vm);
             }
             if (failed.Count > 0)
-                ShowToast(failed.Count == 1 ? $"Não consegui copiar {failed[0]}"
-                    : $"Não consegui copiar {failed.Count} arquivos (ex.: {failed[0]})");
+                ShowToast(failed.Count == 1 ? $"Não consegui adicionar {failed[0]}"
+                    : $"Não consegui adicionar {failed.Count} arquivos (ex.: {failed[0]})");
             else if (fresh.Count > 5)
                 DismissToast();
             if (added.Count > 0)
@@ -431,12 +478,36 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    /// <summary>Releases, at the end of a using block, the claims of the copies an import returned.</summary>
+    private readonly struct ReleaseClaims : IDisposable
+    {
+        private readonly List<string> _paths;
+        public ReleaseClaims(IEnumerable<string?> paths) => _paths = paths.OfType<string>().ToList();
+        public void Dispose() => _paths.ForEach(SoundStorage.Release);
+    }
+
     /// <summary>Sends library copies that no other sound uses to the Recycle Bin.</summary>
     private void RecycleUnused(IEnumerable<string> paths)
     {
         var inUse = new HashSet<string>(_soundsById.Values.Select(s => s.Path), StringComparer.OrdinalIgnoreCase);
         var orphans = paths.Where(p => !inUse.Contains(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        if (orphans.Count > 0) _ = Task.Run(() => orphans.ForEach(SoundStorage.Recycle));
+        if (orphans.Count > 0) _ = Task.Run(() => orphans.ForEach(p => SoundStorage.Recycle(p, StillUsed)));
+    }
+
+    /// <summary>
+    /// Asked by the background recycling right before each copy goes: the list above is from
+    /// when the folder was deleted, and the same file may have been added again since.
+    /// </summary>
+    private bool StillUsed(string path)
+    {
+        try
+        {
+            return _dispatcher.Invoke(() => _soundsById.Values.Any(s => string.Equals(s.Path, path, StringComparison.OrdinalIgnoreCase)));
+        }
+        catch
+        {
+            return true; // the window is gone: keep the copy, a stray file is harmless
+        }
     }
 
     public FolderViewModel CreateFolder(string name)
@@ -575,7 +646,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                    ?? list.FirstOrDefault(d => d.Id == defaultId && !d.IsVirtual)
                    ?? list.FirstOrDefault(d => !d.IsVirtual)
                    ?? list.FirstOrDefault();
-        bool changed = pick?.Id != _selectedMic?.Id;
         _selectedMic = pick;
         OnPropertyChanged(nameof(SelectedMic));
         if (pick != null && _data.MicDeviceId == null)
@@ -583,8 +653,24 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             _data.MicDeviceId = pick.Id;
             ScheduleSave();
         }
-        if (changed && _monitorEnabled) _engine.SetMonitor(true, pick?.Id);
+        // Always, not only when the shown microphone changed: SetMonitor does nothing when the
+        // capture already is what it should be, and reopens one that failed when the device
+        // went away and came back.
+        if (_monitorEnabled) ApplyMonitor();
     }
+
+    /// <summary>
+    /// The microphone "Ouvir meu mic" may play: the one the user chose, only while it is
+    /// connected. The stand-in shown while it is gone is not played (a virtual cable, a webcam,
+    /// the laptop mic sounding the room in the speakers); the monitor waits, switched on, for
+    /// the chosen one to come back.
+    /// </summary>
+    private string? MonitorMicId =>
+        _selectedMic != null && _selectedMic.Id == _data.MicDeviceId ? _selectedMic.Id : null;
+
+    private bool ChosenMicMissing => _monitorEnabled && _data.MicDeviceId != null && MonitorMicId == null;
+
+    private void ApplyMonitor() => _engine.SetMonitor(_monitorEnabled && MonitorMicId != null, MonitorMicId);
 
     private void OnMicDevicesSettled()
     {
@@ -622,59 +708,131 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    /// <summary>
+    /// Whether this app's sounds really are in the microphone (and so in what "Ouvir meu mic"
+    /// captures, which mutes the headphone copy): the registry must be right, this app must
+    /// hold the ring, and an instance of the effect must be processing. A registry that looks
+    /// right is not enough: Windows may still not create the effect.
+    /// </summary>
+    internal static (bool OnMic, bool InRaw) EffectReach(ApoInstallInfo info, MicLinkStatus link)
+    {
+        bool onMic = info.Ready && link.Connected && !link.OtherWriter && link.Listeners > 0;
+        return (onMic, onMic && !info.OldPlacement);
+    }
+
     private void RefreshStatusCore()
     {
         var info = ApoInstaller.GetInfo(_selectedMic?.Id);
         var link = _engine.LinkStatus;
-        _engine.ApoOnMonitoredMic = info.AttachedToMic;
-        IsInstalled = info.Registered;
+        var reach = EffectReach(info, link);
+        _engine.ApoOnMonitoredMic = reach.OnMic;
+        _engine.ApoInRawStreams = reach.InRaw;
+        CanRemoveEffect = info.CanUninstall;
 
-        if (_selectedMic == null)
-        {
-            Show(StatusKind.Problem, "Nenhum microfone encontrado", needsInstall: false);
-        }
-        else if (!info.Registered || !info.AttachedToMic)
-        {
-            Show(StatusKind.Problem, "Efeito não instalado neste microfone", needsInstall: true, "Instalar no microfone");
-        }
-        else if (info.EffectsDisabled)
-        {
-            Show(StatusKind.Problem, "Efeitos de áudio desativados neste microfone", needsInstall: true, "Corrigir");
-        }
-        else
-        {
-            // An outdated DLL keeps working: same dot color, plus a note and the update button.
-            var (kind, text) = link.Listeners > 0
-                ? (StatusKind.Active, link.Listeners == 1 ? "Efeito ativo · 1 programa ouvindo"
-                    : $"Efeito ativo · {link.Listeners} programas ouvindo")
-                : (StatusKind.Idle, "Efeito instalado · nenhum programa usando o microfone");
-            // The status area shows ~60 characters at the default window width.
-            if (info.Outdated)
-                Show(kind, kind == StatusKind.Active ? text + " · versão nova disponível" : "Efeito instalado · há uma versão nova do efeito",
-                    needsInstall: true, "Atualizar efeito", update: true);
-            else
-                Show(kind, text, needsInstall: false);
-        }
+        var status = StatusFor(_selectedMic != null, info, link);
+        StatusKind = status.Kind;
+        StatusText = status.Text;
+        NeedsInstall = status.NeedsInstall;
+        _statusAction = status.Action;
+        if (status.Button != null) InstallButtonText = status.Button;
 
         bool windowsListen = _selectedMic != null && ApoInstaller.IsListenEnabled(_selectedMic.Id);
-        MonitorHint = _monitorEnabled && _engine.MonitorError is { } error ? $"Não consegui ouvir este microfone: {error}"
-            : _monitorEnabled && !_engine.MonitorIsRaw ? "Este microfone não aceita modo raw: no retorno você ouve os sons pelo próprio mic."
+        bool packInUse = status.Action == StatusAction.SoundSettings;
+        MonitorHint = ChosenMicMissing
+                ? "O microfone que você escolheu não está conectado. “Ouvir meu mic” volta sozinho quando ele voltar " +
+                  "(não toco outro microfone no seu fone)."
+            : packInUse
+                ? $"Com {(info.EffectsPack!.Length > 0 ? $"“{info.EffectsPack}”" : "um pacote de efeitos")} em “Aprimoramentos de áudio”, " +
+                  "o Windows deixa o MicPad de fora deste microfone. Nas configurações do microfone, troque para “Efeitos Padrão do Dispositivo”."
+            : link.OtherWriter && info.Ready
+                ? "Só um MicPad por vez envia sons ao microfone, e há outro aberto em outra sessão do Windows (outro usuário deste PC). " +
+                  "Feche o outro para usar este."
+            : _monitorEnabled && _engine.MonitorError is { } error ? $"Não consegui ouvir este microfone: {error}"
+            : _selectedMic != null && info is { Ready: true, OldPlacement: true }
+                ? "Nesta instalação, navegadores (WhatsApp Web, Meet, Discord no navegador) e outros programas que abrem o microfone " +
+                  "em modo raw não recebem os sons. Clique em “Atualizar efeito” para o MicPad entrar neles também."
+            : _engine.MonitorCarriesSounds ? "Com “Ouvir meu mic” ligado, os sons chegam ao seu fone pelo próprio microfone, " +
+                                             "do jeito que os outros ouvem: o volume “No fone” não vale para eles."
             : windowsListen ? "O Windows já repete este microfone no seu fone (opção “Escutar este dispositivo”). " +
                               "Se ouvir sua voz ou os sons duas vezes, desligue essa opção nas configurações de som e use “Ouvir meu mic”."
             : null;
     }
 
-    private void Show(StatusKind kind, string text, bool needsInstall, string? buttonText = null, bool update = false)
+    private void Show(StatusKind kind, string text, bool needsInstall, string? buttonText = null,
+        StatusAction action = StatusAction.Install)
     {
         StatusKind = kind;
         StatusText = text;
         NeedsInstall = needsInstall;
-        _installButtonUpdates = update;
+        _statusAction = action;
         if (buttonText != null) InstallButtonText = buttonText;
     }
 
-    /// <summary>The status bar's action button: installs on the mic, or updates the DLL when that is what it shows.</summary>
-    public Task RunInstallButtonAsync() => _installButtonUpdates ? UpdateAsync() : InstallAsync();
+    /// <summary>
+    /// The status bar for a state: dot, text, and the action button (shown when
+    /// <see cref="StatusView.NeedsInstall"/>). The status area shows ~60 characters at the
+    /// default window width.
+    /// </summary>
+    internal static StatusView StatusFor(bool hasMic, ApoInstallInfo info, MicLinkStatus link)
+    {
+        if (!hasMic) return new(StatusKind.Problem, "Nenhum microfone encontrado");
+        if (!info.Registered || !info.AttachedToMic)
+            return new(StatusKind.Problem, "Efeito não instalado neste microfone", "Instalar no microfone", StatusAction.Install);
+        if (info.EffectsDisabled)
+            return new(StatusKind.Problem, "Efeitos de áudio desativados neste microfone", "Corrigir", StatusAction.Install);
+        // Everything is installed, but Windows runs its effects pack in place of the
+        // microphone's own effects. Only the user changes that, in Settings.
+        if (info.EffectsPack != null)
+            return new(StatusKind.Problem,
+                info.EffectsPack.Length > 0 ? $"Efeito parado: o Windows está usando “{info.EffectsPack}”"
+                    : "Efeito parado: o Windows está usando outros efeitos",
+                "Abrir configurações", StatusAction.SoundSettings);
+        // One ring for the whole machine, one writer: a MicPad in another Windows session
+        // (fast user switching) has it, and this one's sounds go nowhere meanwhile.
+        if (link.OtherWriter) return new(StatusKind.Problem, "Outro MicPad aberto neste PC está com o microfone");
+
+        // The listener count is of effect instances (one per microphone for an endpoint effect,
+        // one per capture mode for the old placement), never of programs, so it is not shown.
+        // An old placement or an outdated DLL keeps working (the old placement only for programs
+        // that do not open the microphone RAW): same dot color, a note and the button that fixes it.
+        bool active = link.Listeners > 0;
+        var kind = active ? StatusKind.Active : StatusKind.Idle;
+        if (info.OldPlacement)
+            return new(kind, active ? "Efeito ativo · microfone em uso · atualize o efeito"
+                    : "Efeito instalado · atualize para funcionar em navegadores",
+                "Atualizar efeito", StatusAction.Install);
+        if (info.Outdated)
+            return new(kind, active ? "Efeito ativo · microfone em uso · versão nova disponível"
+                    : "Efeito instalado · há uma versão nova do efeito",
+                "Atualizar efeito", StatusAction.Update);
+        return new(kind, active ? "Efeito ativo · microfone em uso" : "Efeito instalado · nenhum programa usando o microfone");
+    }
+
+    /// <summary>The status bar's action button: installs on the mic, updates the DLL or opens Windows Settings, whichever it shows.</summary>
+    public Task RunInstallButtonAsync() => _statusAction switch
+    {
+        StatusAction.Update => UpdateAsync(),
+        StatusAction.SoundSettings => OpenSoundSettingsAsync(),
+        _ => InstallAsync(),
+    };
+
+    /// <summary>
+    /// Opens the selected microphone's page in Windows Settings. The choice there is the user's
+    /// to make; the status check notices it on its next tick.
+    /// </summary>
+    private Task OpenSoundSettingsAsync()
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(ApoInstaller.SoundSettingsUri(_selectedMic?.Id)) { UseShellExecute = true };
+            Process.Start(psi)?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"Não consegui abrir as configurações de som: {ex.Message}");
+        }
+        return Task.CompletedTask;
+    }
 
     public async Task UpdateAsync()
     {
@@ -740,17 +898,30 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     // ---- Misc ------------------------------------------------------------------------
 
-    public void ShowToast(string message)
+    /// <summary>
+    /// Shows a notice; it goes away after a few seconds unless <paramref name="sticky"/>. A
+    /// sticky one stays until the user closes it: passing notices show over it and give way.
+    /// </summary>
+    public void ShowToast(string message, bool sticky = false)
     {
+        if (sticky) _stickyToast = message;
         Toast = message;
         _toastTimer.Stop();
-        _toastTimer.Start();
+        if (!sticky) _toastTimer.Start();
     }
 
+    /// <summary>Ends a passing notice (the sticky one, if any, comes back).</summary>
     public void DismissToast()
     {
         _toastTimer.Stop();
-        Toast = null;
+        Toast = _stickyToast;
+    }
+
+    /// <summary>The user closed the notice on screen.</summary>
+    public void CloseToast()
+    {
+        if (Toast == _stickyToast) _stickyToast = null;
+        DismissToast();
     }
 
     private void ScheduleSave()

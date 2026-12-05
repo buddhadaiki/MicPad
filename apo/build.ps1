@@ -10,6 +10,9 @@ $ProgressPreference = 'SilentlyContinue'
 $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'build\apo'
 New-Item -ItemType Directory -Force $out | Out-Null
+# Start from an empty folder: the linker updates an existing PDB in place and gives it a new
+# signature, which lands in the DLL, so a rebuild over old outputs never matches a clean one.
+Get-ChildItem $out -File | Remove-Item -Force -ErrorAction Stop
 
 $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
 $vs = & "$installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -58,20 +61,27 @@ if ($sdk) {
 }
 
 $src = $PSScriptRoot
-$common = '/nologo /std:c++17 /O2 /MT /EHsc /W4 /WX /sdl /permissive- /guard:cf /DUNICODE /D_UNICODE /Zi'
+# Same source, same DLL bytes: the app and the Setup compare the registered DLL with the app's
+# by SHA-256, and a DLL that differed on every build looked like a new effect each time (the
+# Setup restarted the audio service for nothing). /Brepro (compiler and linker) drops the
+# timestamps; /Z7 instead of /Zi keeps the debug info in the .obj, because a /Zi object points
+# at a compiler PDB with a random signature (and that PDB was shared by the three cl runs, which
+# could fail with C1041). /PDBALTPATH keeps the build folder out of the DLL.
+$common = '/nologo /std:c++17 /O2 /MT /EHsc /W4 /WX /sdl /permissive- /guard:cf /DUNICODE /D_UNICODE /Z7 /Brepro'
 
 # /DEBUG:FULL makes the linker honour /PDB (without /DEBUG no PDB is written).
-$dllCmd = "cl $common /LD `"$src\MicPadApo.cpp`" /Fo`"$out\\`" /Fd`"$out\MicPadApo_cl.pdb`" " +
-          "/link /DEF:`"$src\MicPadApo.def`" /OUT:`"$out\MicPadApo.dll`" /DEBUG:FULL /PDB:`"$out\MicPadApo.pdb`" " +
+$dllCmd = "cl $common /LD `"$src\MicPadApo.cpp`" /Fo`"$out\\`" " +
+          "/link /DEF:`"$src\MicPadApo.def`" /OUT:`"$out\MicPadApo.dll`" /DEBUG:FULL /PDB:`"$out\MicPadApo.pdb`" /Brepro /PDBALTPATH:MicPadApo.pdb " +
           "/IMPLIB:`"$out\MicPadApo.lib`" " +
           "/guard:cf /CETCOMPAT /DYNAMICBASE /NXCOMPAT /OPT:REF /OPT:ICF ole32.lib advapi32.lib"
-$testCmd = "cl $common `"$src\test\ApoHarness.cpp`" /Fo`"$out\\`" /Fd`"$out\ApoHarness_cl.pdb`" " +
+$testCmd = "cl $common `"$src\test\ApoHarness.cpp`" /Fo`"$out\\`" " +
            "/link /OUT:`"$out\ApoHarness.exe`" ole32.lib"
-$e2eCmd = "cl $common `"$src\test\E2EHost.cpp`" /Fo`"$out\\`" /Fd`"$out\E2EHost_cl.pdb`" " +
+$e2eCmd = "cl $common `"$src\test\E2EHost.cpp`" /Fo`"$out\\`" " +
           "/link /OUT:`"$out\E2EHost.exe`" ole32.lib"
 
 $log = cmd /v:on /c "set `"PATH=%PATH%;$installer`" && `"$vcvars`" >nul && $sdkSetup$dllCmd && $testCmd && $e2eCmd" 2>&1
-$log | Where-Object { $_ -match 'error|warning|Creating library' } | ForEach-Object { Write-Host $_ }
+# MSVC speaks the system language: 'erro' / 'aviso' on a Portuguese Windows.
+$log | Where-Object { $_ -match 'error|warning|erro|aviso|Creating library|Criando biblioteca' } | ForEach-Object { Write-Host $_ }
 if ($LASTEXITCODE -ne 0) { throw "MSVC build failed ($LASTEXITCODE)" }
 Write-Host "Built $out\MicPadApo.dll"
 

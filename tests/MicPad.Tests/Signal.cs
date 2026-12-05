@@ -18,6 +18,33 @@ internal static class Signal
         }
     }
 
+    /// <summary>
+    /// Writes a 16-bit big-endian AIFF (what Logic, GarageBand and older Macs export) with a sine
+    /// of amplitude 0.5 on every channel. Written by hand: nothing in the app may help make it.
+    /// </summary>
+    public static void WriteAiffTone(string path, double freq, double seconds, int rate, int channels)
+    {
+        int frames = (int)(seconds * rate);
+        int dataBytes = frames * channels * 2;
+        using var w = new BinaryWriter(File.Create(path));
+        void Be32(int v) { w.Write((byte)(v >> 24)); w.Write((byte)(v >> 16)); w.Write((byte)(v >> 8)); w.Write((byte)v); }
+        void Be16(int v) { w.Write((byte)(v >> 8)); w.Write((byte)v); }
+        w.Write("FORM"u8); Be32(4 + (8 + 18) + (8 + 8 + dataBytes)); w.Write("AIFF"u8);
+        w.Write("COMM"u8); Be32(18); Be16(channels); Be32(frames); Be16(16);
+        // Sample rate as an 80-bit IEEE extended: exponent (bias 16383), then a 64-bit mantissa
+        // with the integer bit set.
+        int top = 31 - System.Numerics.BitOperations.LeadingZeroCount((uint)rate);
+        Be16(16383 + top);
+        ulong mantissa = (ulong)rate << (63 - top);
+        Be32((int)(mantissa >> 32)); Be32((int)mantissa);
+        w.Write("SSND"u8); Be32(8 + dataBytes); Be32(0); Be32(0);
+        for (int i = 0; i < frames; i++)
+        {
+            short v = (short)Math.Round(0.5 * short.MaxValue * Math.Sin(2 * Math.PI * freq * i / rate));
+            for (int c = 0; c < channels; c++) Be16(v);
+        }
+    }
+
     /// <summary>Amplitude of the sine at <paramref name="freq"/> in x[start..start+n).</summary>
     public static double Goertzel(IReadOnlyList<float> x, int start, int n, double freq, int rate)
     {

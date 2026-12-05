@@ -4,7 +4,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using MicPad.Audio;
 using MicPad.Install;
+using MicPad.ViewModels;
 using Microsoft.Win32;
 using static MicPad.Install.EndpointEffects;
 
@@ -18,9 +20,10 @@ static class InstallerTests
     private const string OnionEfx = "{5E7A3C11-3333-4C4C-9D9D-000000000003}";
     private const string CMediaLegacySfx = "{A1B2C3D4-4444-4D4D-8E8E-000000000004}";
     private const string CMediaLegacyMfx = "{A1B2C3D4-5555-4E4E-9F9F-000000000005}";
-    private const string NewDriverMfx = "{0F0E0D0C-6666-4F4F-8A8A-000000000006}";
     private const string LateSfx = "{12345678-7777-4A4A-8B8B-000000000007}";
-    private const string LateMfx = "{12345678-8888-4B4B-9C9C-000000000008}";
+    private const string CMediaLegacyEfx = "{A1B2C3D4-9999-4A4A-8B8B-000000000009}";
+    private const string NewDriverEfx = "{0F0E0D0C-AAAA-4B4B-9C9C-00000000000A}";
+    private const string LateEfx = "{12345678-BBBB-4C4C-8D8D-00000000000B}";
     private const string ModeSpeech = "{FC1CFC9B-B9D6-4CFA-B5E0-4BB2166878B2}";
     private const string ModeCommunications = "{98951333-B9CD-48B1-A0A3-FF40682D73F7}";
     private const string OtherValue = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
@@ -40,11 +43,16 @@ static class InstallerTests
             using (var root = Registry.CurrentUser.CreateSubKey(rootPath))
             {
                 EndpointRoundTrips(root);
+                EffectsPacks(root);
+                ComRegistrationWithoutDll(root);
             }
+            EffectReach();
+            StatusMessages();
             EndpointIds();
             CommandLine();
             OutdatedDetection();
             FolderSecurity();
+            DllStillLoaded();
         }
         catch (Exception ex)
         {
@@ -70,9 +78,21 @@ static class InstallerTests
         fx.SetValue(CompositeMfxKey, new[] { CMediaMfx }, RegistryValueKind.MultiString);
         fx.SetValue(MfxModesKey, new[] { ModeDefault, ModeSpeech, ModeCommunications }, RegistryValueKind.MultiString);
         fx.SetValue(CompositeEfxKey, new[] { OnionEfx }, RegistryValueKind.MultiString);
+        fx.SetValue(EfxModesKey, new[] { ModeDefault, ModeRaw, ModeCommunications }, RegistryValueKind.MultiString);
         fx.SetValue(LegacySfxKey, CMediaLegacySfx, RegistryValueKind.String);
         fx.SetValue(LegacyMfxKey, CMediaLegacyMfx, RegistryValueKind.String);
         fx.SetValue(OtherValue, 3, RegistryValueKind.DWord);
+    }
+
+    /// <summary>What the mode-effect versions (1.0.x) saved before adding MicPad to the mode effects of <see cref="UserMic"/>.</summary>
+    private static void ModeEffectBackup(RegistryKey backup)
+    {
+        backup.SetValue(CompositeSfxKey, new[] { SoundpadSfx }, RegistryValueKind.MultiString);
+        backup.SetValue(SfxModesKey, new[] { ModeDefault, ModeCommunications }, RegistryValueKind.MultiString);
+        backup.SetValue(DisableSysFxKey, AbsentMarkerForTests, RegistryValueKind.String);
+        backup.SetValue(CompositeMfxKey, new[] { CMediaMfx }, RegistryValueKind.MultiString);
+        backup.SetValue(MfxModesKey, new[] { ModeDefault, ModeSpeech, ModeCommunications }, RegistryValueKind.MultiString);
+        backup.SetValue("Saved", 1, RegistryValueKind.DWord);
     }
 
     private static void EndpointRoundTrips(RegistryKey root)
@@ -99,18 +119,21 @@ static class InstallerTests
             using (var backup = root.OpenSubKey(backupPath)) EndpointEffects.Detach(fx, backup, logger);
             root.DeleteSubKeyTree(backupPath, throwOnMissingSubKey: false);
         }
-        bool Attached(RegistryKey fx) => ReadList(fx, CompositeMfxKey).Contains(ApoInstaller.Clsid, StringComparer.OrdinalIgnoreCase);
+        bool Attached(RegistryKey fx) => Placement(fx) == EffectPlacement.Endpoint;
 
         Console.WriteLine("[installer: user's microphone]");
         using (var fx = NewEndpoint(out var backup))
         {
             UserMic(fx);
             var before = Snapshot(fx);
+            Check(Placement(fx) == EffectPlacement.None, "not installed: no placement");
             Attach(fx, backup);
-            Check(Same(ReadList(fx, CompositeMfxKey), CMediaMfx, ApoInstaller.Clsid), "MicPad after the driver's mode effect");
-            Check(Same(ReadList(fx, CompositeSfxKey), SoundpadSfx) && Same(ReadList(fx, CompositeEfxKey), OnionEfx),
-                "Soundpad and Onion Board untouched");
-            Check(Same(ReadList(fx, MfxModesKey), ModeDefault, ModeSpeech, ModeCommunications), "mode list untouched");
+            Check(Same(ReadList(fx, CompositeEfxKey), OnionEfx, ApoInstaller.Clsid), "MicPad after the other endpoint effect");
+            Check(Same(ReadList(fx, CompositeSfxKey), SoundpadSfx) && Same(ReadList(fx, CompositeMfxKey), CMediaMfx),
+                "Soundpad and the driver's mode effect untouched");
+            Check(Same(ReadList(fx, MfxModesKey), ModeDefault, ModeSpeech, ModeCommunications) &&
+                  Same(ReadList(fx, EfxModesKey), ModeDefault, ModeRaw, ModeCommunications), "mode lists untouched");
+            Check(Placement(fx) == EffectPlacement.Endpoint, "placement: endpoint effect (runs for raw streams too)");
             Detach(fx, backup);
             CheckSame(before, Snapshot(fx), "uninstall restores every value");
         }
@@ -120,31 +143,35 @@ static class InstallerTests
         {
             var before = Snapshot(fx);
             Attach(fx, backup);
-            Check(Attached(fx) && Same(ReadList(fx, MfxModesKey), ModeDefault), "MicPad added with the default mode");
+            Check(Attached(fx) && Same(ReadList(fx, CompositeEfxKey), ApoInstaller.Clsid), "MicPad alone in the endpoint effects");
+            Check(fx.GetValue(MfxModesKey) == null && fx.GetValue(EfxModesKey) == null && fx.GetValue(CompositeMfxKey) == null,
+                "no mode list and no mode effect created (an endpoint effect needs none)");
             Detach(fx, backup);
             CheckSame(before, Snapshot(fx), "uninstall leaves it empty again");
         }
 
-        Console.WriteLine("[installer: no composite MFX, legacy ,6 present]");
+        Console.WriteLine("[installer: no composite EFX, legacy ,7 present]");
         using (var fx = NewEndpoint(out var backup))
         {
+            fx.SetValue(LegacyEfxKey, CMediaLegacyEfx, RegistryValueKind.String);
             fx.SetValue(LegacyMfxKey, CMediaLegacyMfx, RegistryValueKind.String);
             fx.SetValue(CompositeSfxKey, new[] { SoundpadSfx }, RegistryValueKind.MultiString);
             var before = Snapshot(fx);
             Attach(fx, backup);
-            Check(Same(ReadList(fx, CompositeMfxKey), CMediaLegacyMfx, ApoInstaller.Clsid), "legacy effect kept in the new list");
+            Check(Same(ReadList(fx, CompositeEfxKey), CMediaLegacyEfx, ApoInstaller.Clsid), "legacy endpoint effect kept in the new list");
+            Check(fx.GetValue(CompositeMfxKey) == null, "legacy mode effect left alone");
             Detach(fx, backup);
-            CheckSame(before, Snapshot(fx), "uninstall removes the list and the mode it created");
+            CheckSame(before, Snapshot(fx), "uninstall removes the list it created");
         }
 
-        Console.WriteLine("[installer: no composite MFX, legacy ,6, effect added later]");
+        Console.WriteLine("[installer: no composite EFX, legacy ,7, effect added later]");
         using (var fx = NewEndpoint(out var backup))
         {
-            fx.SetValue(LegacyMfxKey, CMediaLegacyMfx, RegistryValueKind.String);
+            fx.SetValue(LegacyEfxKey, CMediaLegacyEfx, RegistryValueKind.String);
             Attach(fx, backup);
-            fx.SetValue(CompositeMfxKey, new[] { CMediaLegacyMfx, ApoInstaller.Clsid, LateMfx }, RegistryValueKind.MultiString);
+            fx.SetValue(CompositeEfxKey, new[] { CMediaLegacyEfx, ApoInstaller.Clsid, LateEfx }, RegistryValueKind.MultiString);
             Detach(fx, backup);
-            Check(Same(ReadList(fx, CompositeMfxKey), CMediaLegacyMfx, LateMfx), "list kept when someone else uses it");
+            Check(Same(ReadList(fx, CompositeEfxKey), CMediaLegacyEfx, LateEfx), "list kept when someone else uses it");
         }
 
         Console.WriteLine("[installer: DisableSysFx = 1]");
@@ -166,12 +193,12 @@ static class InstallerTests
             Attach(fx, backup);
             // A driver update: FxProperties is written from scratch, MicPad is gone.
             foreach (var name in fx.GetValueNames()) fx.DeleteValue(name);
-            fx.SetValue(CompositeMfxKey, new[] { NewDriverMfx }, RegistryValueKind.MultiString);
+            fx.SetValue(CompositeEfxKey, new[] { NewDriverEfx }, RegistryValueKind.MultiString);
             fx.SetValue(MfxModesKey, new[] { ModeSpeech }, RegistryValueKind.MultiString);
             fx.SetValue(DisableSysFxKey, 0, RegistryValueKind.DWord);
             var afterDriver = Snapshot(fx);
             Attach(fx, backup);
-            Check(Same(ReadList(fx, CompositeMfxKey), NewDriverMfx, ApoInstaller.Clsid), "reinstalled after the new driver's effect");
+            Check(Same(ReadList(fx, CompositeEfxKey), NewDriverEfx, ApoInstaller.Clsid), "reinstalled after the new driver's effect");
             Check(log.Any(l => l.Contains("backup é refeito")), "backup redone (logged)");
             Detach(fx, backup);
             CheckSame(afterDriver, Snapshot(fx), "uninstall restores the new driver's values, not the old ones");
@@ -198,9 +225,9 @@ static class InstallerTests
             UserMic(expected);
             Attach(fx, backup);
             fx.SetValue(CompositeSfxKey, ReadList(fx, CompositeSfxKey).Append(LateSfx).ToArray(), RegistryValueKind.MultiString);
-            fx.SetValue(CompositeMfxKey, ReadList(fx, CompositeMfxKey).Append(LateMfx).ToArray(), RegistryValueKind.MultiString);
+            fx.SetValue(CompositeEfxKey, ReadList(fx, CompositeEfxKey).Append(LateEfx).ToArray(), RegistryValueKind.MultiString);
             expected.SetValue(CompositeSfxKey, new[] { SoundpadSfx, LateSfx }, RegistryValueKind.MultiString);
-            expected.SetValue(CompositeMfxKey, new[] { CMediaMfx, LateMfx }, RegistryValueKind.MultiString);
+            expected.SetValue(CompositeEfxKey, new[] { OnionEfx, LateEfx }, RegistryValueKind.MultiString);
             Detach(fx, backup);
             CheckSame(Snapshot(expected), Snapshot(fx), "other programs' effects kept, only MicPad removed");
         }
@@ -219,10 +246,130 @@ static class InstallerTests
                 old.SetValue("Saved", 1, RegistryValueKind.DWord);
             }
             fx.SetValue(CompositeSfxKey, new[] { SoundpadSfx, ApoInstaller.Clsid }, RegistryValueKind.MultiString);
+            Check(Placement(fx) == EffectPlacement.Old, "stream effect: old placement");
             Attach(fx, backup);
-            Check(Same(ReadList(fx, CompositeSfxKey), SoundpadSfx) && Attached(fx), "moved from SFX to MFX");
+            Check(Same(ReadList(fx, CompositeSfxKey), SoundpadSfx) && Attached(fx), "moved from SFX to EFX");
             Detach(fx, backup);
             CheckSame(before, Snapshot(fx), "uninstall restores every value");
+        }
+
+        // The bug this placement fixes: as a mode effect MicPad was never created for RAW
+        // streams, which is how Chromium-based programs (browsers, Electron) open the mic.
+        Console.WriteLine("[installer: upgrade from the mode-effect version (raw streams skipped MicPad)]");
+        using (var fx = NewEndpoint(out var backup))
+        {
+            UserMic(fx);
+            var before = Snapshot(fx);
+            using (var old = root.CreateSubKey(backup)) ModeEffectBackup(old);
+            fx.SetValue(CompositeMfxKey, new[] { CMediaMfx, ApoInstaller.Clsid }, RegistryValueKind.MultiString);
+            Check(Placement(fx) == EffectPlacement.Old, "mode effect: old placement (raw streams skip it)");
+            Attach(fx, backup);
+            Check(Same(ReadList(fx, CompositeMfxKey), CMediaMfx), "taken out of the mode effects (never in two lists: the sounds would be added twice)");
+            Check(Same(ReadList(fx, CompositeEfxKey), OnionEfx, ApoInstaller.Clsid) && Placement(fx) == EffectPlacement.Endpoint,
+                "moved from MFX to EFX");
+            Check(Same(ReadList(fx, MfxModesKey), ModeDefault, ModeSpeech, ModeCommunications), "the driver's mode list is still there");
+            Detach(fx, backup);
+            CheckSame(before, Snapshot(fx), "uninstall restores every value");
+        }
+
+        Console.WriteLine("[installer: upgrade from the mode-effect version that had created the MFX list]");
+        using (var fx = NewEndpoint(out var backup))
+        {
+            fx.SetValue(LegacyMfxKey, CMediaLegacyMfx, RegistryValueKind.String);
+            var before = Snapshot(fx);
+            using (var old = root.CreateSubKey(backup))
+            {
+                // 1.0.x on a microphone without composite lists: it created the mode-effect list
+                // (seeded with the legacy effect) and the mode list.
+                foreach (var name in new[] { CompositeSfxKey, SfxModesKey, DisableSysFxKey, CompositeMfxKey, MfxModesKey })
+                    old.SetValue(name, AbsentMarkerForTests, RegistryValueKind.String);
+                old.SetValue("MfxSeededFromLegacy", CMediaLegacyMfx, RegistryValueKind.String);
+                old.SetValue("Saved", 1, RegistryValueKind.DWord);
+            }
+            fx.SetValue(CompositeMfxKey, new[] { CMediaLegacyMfx, ApoInstaller.Clsid }, RegistryValueKind.MultiString);
+            fx.SetValue(MfxModesKey, new[] { ModeDefault }, RegistryValueKind.MultiString);
+            Attach(fx, backup);
+            Check(fx.GetValue(CompositeMfxKey) == null && fx.GetValue(MfxModesKey) == null,
+                "the mode-effect list and mode list the old version created are gone");
+            Check(Same(ReadList(fx, CompositeEfxKey), ApoInstaller.Clsid), "MicPad is an endpoint effect");
+            Detach(fx, backup);
+            CheckSame(before, Snapshot(fx), "uninstall leaves only the driver's legacy value");
+        }
+
+        Console.WriteLine("[installer: MicPad left in two lists by hand]");
+        using (var fx = NewEndpoint(out var backup))
+        {
+            UserMic(fx);
+            var before = Snapshot(fx);
+            using (var old = root.CreateSubKey(backup)) ModeEffectBackup(old);
+            fx.SetValue(CompositeMfxKey, new[] { CMediaMfx, ApoInstaller.Clsid }, RegistryValueKind.MultiString);
+            fx.SetValue(CompositeEfxKey, new[] { OnionEfx, ApoInstaller.Clsid }, RegistryValueKind.MultiString);
+            Check(Placement(fx) == EffectPlacement.Old, "in two lists: old placement, so the app offers the fix");
+            Attach(fx, backup);
+            Check(Same(ReadList(fx, CompositeMfxKey), CMediaMfx) && Same(ReadList(fx, CompositeEfxKey), OnionEfx, ApoInstaller.Clsid),
+                "install leaves it in the endpoint effects only");
+            Detach(fx, backup);
+            CheckSame(before, Snapshot(fx), "uninstall removes it from every list");
+        }
+
+        Console.WriteLine("[installer: driver rewrites FxProperties, then the effect is removed instead of reinstalled]");
+        using (var fx = NewEndpoint(out var backup))
+        {
+            UserMic(fx);
+            fx.SetValue(DisableSysFxKey, 1, RegistryValueKind.DWord);
+            Attach(fx, backup);
+            foreach (var name in fx.GetValueNames()) fx.DeleteValue(name);
+            fx.SetValue(CompositeEfxKey, new[] { NewDriverEfx }, RegistryValueKind.MultiString);
+            fx.SetValue(DisableSysFxKey, 0, RegistryValueKind.DWord);
+            var afterDriver = Snapshot(fx);
+            Detach(fx, backup);
+            CheckSame(afterDriver, Snapshot(fx), "a microphone MicPad is no longer on is left alone (an old backup does not turn its effects off)");
+        }
+
+        Console.WriteLine("[installer: effects were off before the install, somebody changed that value later]");
+        using (var fx = NewEndpoint(out var backup))
+        {
+            UserMic(fx);
+            fx.SetValue(DisableSysFxKey, 1, RegistryValueKind.DWord);
+            Attach(fx, backup);
+            fx.DeleteValue(DisableSysFxKey);
+            Detach(fx, backup);
+            Check(fx.GetValue(DisableSysFxKey) == null, "a value changed since the install is not put back");
+        }
+
+        Console.WriteLine("[installer: mode list changed by someone else after a 1.0.x install]");
+        using (var fx = NewEndpoint(out var backup))
+        using (var expected = root.CreateSubKey($@"ep{n}\Expected"))
+        {
+            UserMic(fx);
+            UserMic(expected);
+            using (var old = root.CreateSubKey(backup)) ModeEffectBackup(old);
+            fx.SetValue(CompositeMfxKey, new[] { CMediaMfx, ApoInstaller.Clsid }, RegistryValueKind.MultiString);
+            var changed = new[] { ModeDefault, ModeSpeech, ModeCommunications, ModeRaw };
+            fx.SetValue(MfxModesKey, changed, RegistryValueKind.MultiString);
+            expected.SetValue(MfxModesKey, changed, RegistryValueKind.MultiString);
+            Detach(fx, backup);
+            CheckSame(Snapshot(expected), Snapshot(fx), "the mode somebody else added stays");
+        }
+
+        Console.WriteLine("[installer: 1.0.x had added the default mode to the driver's mode list]");
+        using (var fx = NewEndpoint(out var backup))
+        {
+            fx.SetValue(CompositeMfxKey, new[] { CMediaMfx }, RegistryValueKind.MultiString);
+            fx.SetValue(MfxModesKey, new[] { ModeSpeech }, RegistryValueKind.MultiString);
+            var before = Snapshot(fx);
+            using (var old = root.CreateSubKey(backup))
+            {
+                foreach (var name in new[] { CompositeSfxKey, SfxModesKey, DisableSysFxKey })
+                    old.SetValue(name, AbsentMarkerForTests, RegistryValueKind.String);
+                old.SetValue(CompositeMfxKey, new[] { CMediaMfx }, RegistryValueKind.MultiString);
+                old.SetValue(MfxModesKey, new[] { ModeSpeech }, RegistryValueKind.MultiString);
+                old.SetValue("Saved", 1, RegistryValueKind.DWord);
+            }
+            fx.SetValue(CompositeMfxKey, new[] { CMediaMfx, ApoInstaller.Clsid }, RegistryValueKind.MultiString);
+            fx.SetValue(MfxModesKey, new[] { ModeDefault, ModeSpeech }, RegistryValueKind.MultiString);
+            Detach(fx, backup);
+            CheckSame(before, Snapshot(fx), "the mode MicPad had added is taken back");
         }
     }
 
@@ -252,6 +399,58 @@ static class InstallerTests
             .Select(k => $"{k}: {(expected.TryGetValue(k, out var e) ? e : "(ausente)")} -> {(actual.TryGetValue(k, out var a) ? a : "(ausente)")}")
             .ToList();
         Check(diffs.Count == 0, diffs.Count == 0 ? what : $"{what}\n        {string.Join("\n        ", diffs)}");
+    }
+
+    // ---- Windows effects pack ("Audio enhancements") ----------------------------------
+
+    private static void EffectsPacks(RegistryKey root)
+    {
+        Console.WriteLine("[installer: Windows effects pack selected for the microphone]");
+        // Made-up ids: a registered pack, and the id Windows writes for "Device Default Effects".
+        const string pack = "{7C1D9E20-AAAA-4B1B-9C2C-00000000000A}";
+        const string deviceDefault = "{7C1D9E20-BBBB-4B1B-9C2C-00000000000B}";
+        const string instance = @"SWD\DRIVERENUM\{7c1d9e20-cccc-4b1b-9c2c-00000000000c}#TestPack&1&2&0";
+
+        using var props = root.CreateSubKey(@"pack\Properties");
+        using var packs = root.CreateSubKey(@"pack\EffectsPacks");
+        using var devices = root.CreateSubKey(@"pack\Enum");
+        using (var registered = packs.CreateSubKey(pack.ToLowerInvariant()))
+            registered.SetValue(PackDeviceKey, instance, RegistryValueKind.String);
+
+        Check(SelectedEffectsPack(props, packs) == null, "no choice recorded: the device's effects are in use");
+        props.SetValue(EffectsPackKey, deviceDefault, RegistryValueKind.String);
+        Check(SelectedEffectsPack(props, packs) == null, "an id that names no pack (device default effects): none");
+        props.SetValue(EffectsPackKey, pack, RegistryValueKind.String);
+        Check(string.Equals(SelectedEffectsPack(props, packs), pack, StringComparison.OrdinalIgnoreCase),
+            "a registered pack is found, whatever the letter case");
+        Check(SelectedEffectsPack(props, null) == null, "no EffectsPacks key: none");
+        Check(SelectedEffectsPack(null, packs) == null, "no Properties key: none");
+        props.SetValue(EffectsPackKey, pack + @"\x", RegistryValueKind.String);
+        Check(SelectedEffectsPack(props, packs) == null, "a value that is not a GUID: none");
+        props.SetValue(EffectsPackKey, new byte[] { 1, 2, 3 }, RegistryValueKind.Binary);
+        Check(SelectedEffectsPack(props, packs) == null, "a value of another type: none");
+
+        string found = pack.ToLowerInvariant();
+        Check(EffectsPackName(packs, found, devices) == null, "pack device not in Enum: no name");
+        using (var device = devices.CreateSubKey(instance))
+        {
+            device.SetValue("DeviceDesc", "@oem00.inf,%apo.componentdesc%;Pacote de Teste", RegistryValueKind.String);
+            Check(EffectsPackName(packs, found, devices) == "Pacote de Teste", "name taken from the end of DeviceDesc");
+            device.SetValue("DeviceDesc", "@oem00.inf,%apo.componentdesc%", RegistryValueKind.String);
+            Check(EffectsPackName(packs, found, devices) == null, "an unresolved resource reference is not a name");
+            device.SetValue("FriendlyName", "  Nome Amigável  ", RegistryValueKind.String);
+            Check(EffectsPackName(packs, found, devices) == "Nome Amigável", "FriendlyName comes first, trimmed");
+            device.SetValue("FriendlyName", new string('x', 200), RegistryValueKind.String);
+            Check(EffectsPackName(packs, found, devices)?.Length == 40, "a long name is cut to fit the status line");
+        }
+        Check(EffectsPackName(packs, deviceDefault, devices) == null, "unknown pack: no name");
+        Check(EffectsPackName(null, found, devices) == null && EffectsPackName(packs, found, null) == null, "missing keys: no name");
+
+        const string guid = "{1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d}";
+        Check(ApoInstaller.SoundSettingsUri("{0.0.1.00000000}." + guid) == "ms-settings:sound-properties?endpointId={0.0.1.00000000}." + guid,
+            "settings link opens the microphone's own page");
+        foreach (var id in new[] { null, "", guid, "{0.0.1.00000000}." + guid + "&x=1", "{0.0.1.00000000}." + guid + @"\Properties" })
+            Check(ApoInstaller.SoundSettingsUri(id) == "ms-settings:sound", $"settings link falls back to the sound page: {id ?? "(null)"}");
     }
 
     // ---- Microphone ids, command line ------------------------------------------------
@@ -327,6 +526,17 @@ static class InstallerTests
         {
             string registered = Path.Combine(dir, "registered", "MicPadApo.dll");
             string bundled = Path.Combine(dir, "app", "apo", "MicPadApo.dll");
+            bool emptyIsDifferent;
+            try
+            {
+                emptyIsDifferent = !ApoDllCheck.SamePath("", registered) && !ApoDllCheck.SamePath(registered, " \"\" ");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"       {ex.GetType().Name}: {ex.Message}");
+                emptyIsDifferent = false;
+            }
+            Check(emptyIsDifferent, "an empty registered path (broken InprocServer32) is a different path, not an exception");
             Directory.CreateDirectory(Path.GetDirectoryName(registered)!);
             Directory.CreateDirectory(Path.GetDirectoryName(bundled)!);
             File.WriteAllBytes(registered, new byte[] { 1, 2, 3, 4 });
@@ -358,6 +568,141 @@ static class InstallerTests
         }
         finally
         {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// The DLL was deleted by hand (or by an antivirus) but its COM/APO keys stayed: regsvr32 /u
+    /// cannot run without the file, so uninstalling must remove the keys itself, and leave every
+    /// other CLSID alone.
+    /// </summary>
+    private static void ComRegistrationWithoutDll(RegistryKey root)
+    {
+        Console.WriteLine("[installer: COM registration with the DLL missing]");
+        const string other = "{11111111-2222-3333-4444-555555555555}";
+        string clsid = ApoInstaller.Clsid;
+        using (var k = root.CreateSubKey($@"SOFTWARE\Classes\CLSID\{clsid}\InprocServer32"))
+            k.SetValue("", @"C:\nao-existe\MicPadApo.dll");
+        using (var k = root.CreateSubKey($@"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{clsid}"))
+            k.SetValue("FriendlyName", "MicPad");
+        root.CreateSubKey($@"SOFTWARE\Classes\CLSID\{other}\InprocServer32")?.Dispose();
+        root.CreateSubKey($@"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{other}")?.Dispose();
+
+        bool removed = ApoInstaller.RemoveComRegistration(root);
+        Check(removed, "reports that it removed something");
+        using (var k = root.OpenSubKey($@"SOFTWARE\Classes\CLSID\{clsid}"))
+            Check(k == null, "MicPad's CLSID key is gone");
+        using (var k = root.OpenSubKey($@"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{clsid}"))
+            Check(k == null, "MicPad's APO key is gone");
+        using (var k = root.OpenSubKey($@"SOFTWARE\Classes\CLSID\{other}\InprocServer32"))
+            Check(k != null, "another CLSID is untouched");
+        using (var k = root.OpenSubKey($@"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{other}"))
+            Check(k != null, "another APO is untouched");
+        Check(!ApoInstaller.RemoveComRegistration(root), "a second call has nothing to do");
+
+        // What the app offers: "Remover efeito do microfone" stays available while any trace is left.
+        Check(!new ApoInstallInfo(false, false, false).CanUninstall, "nothing left: nothing to remove");
+        Check(new ApoInstallInfo(true, false, false).CanUninstall, "registered DLL: can remove");
+        Check(new ApoInstallInfo(false, true, false).CanUninstall, "DLL gone but still on the mic list: can remove");
+        Check(new ApoInstallInfo(false, false, false) { ClsidRegistered = true }.CanUninstall,
+              "DLL gone but CLSID still registered: can remove");
+    }
+
+    /// <summary>
+    /// The headphone copy of the sounds is muted only while the effect really runs: everything
+    /// right in the registry is not enough (Windows may still not create it), and a MicPad in
+    /// another Windows session holding the ring means this app's sounds go nowhere.
+    /// </summary>
+    private static void EffectReach()
+    {
+        Console.WriteLine("[status: when the effect really carries the sounds]");
+        var ready = new ApoInstallInfo(true, true, false);
+        var running = new MicLinkStatus(Connected: true, Listeners: 1);
+
+        var r = MainViewModel.EffectReach(ready, running);
+        Check(r.OnMic && r.InRaw, "ready, connected, an instance running: on the mic and in raw streams");
+        r = MainViewModel.EffectReach(ready, new MicLinkStatus(true, 0));
+        Check(!r.OnMic && !r.InRaw, "registry right but no instance running: not carried");
+        r = MainViewModel.EffectReach(ready, new MicLinkStatus(false, 2, OtherWriter: true));
+        Check(!r.OnMic && !r.InRaw, "another MicPad holds the ring: this app's sounds are not carried");
+        r = MainViewModel.EffectReach(ready with { OldPlacement = true }, running);
+        Check(r.OnMic && !r.InRaw, "old placement: normal streams only");
+        r = MainViewModel.EffectReach(ready with { EffectsPack = "Voice Clarity" }, running);
+        Check(!r.OnMic && !r.InRaw, "effects pack in use: not carried");
+    }
+
+    /// <summary>What the status bar says, and what its button does, in each state.</summary>
+    private static void StatusMessages()
+    {
+        Console.WriteLine("[status: text and button for each state]");
+        var ready = new ApoInstallInfo(true, true, false);
+        var idle = new MicLinkStatus(true, 0);
+        var busy = new MicLinkStatus(true, 3);
+
+        void Expect(StatusView v, StatusKind kind, string text, StatusAction? action, string what)
+        {
+            bool ok = v.Kind == kind && v.Text == text && (action == null ? !v.NeedsInstall : v.NeedsInstall && v.Action == action);
+            Check(ok, $"{what}: {v.Kind} “{v.Text}” {(v.NeedsInstall ? $"[{v.Button} -> {v.Action}]" : "")}");
+        }
+
+        Expect(MainViewModel.StatusFor(false, ready, busy), StatusKind.Problem, "Nenhum microfone encontrado", null, "no microphone");
+        Expect(MainViewModel.StatusFor(true, ready, idle), StatusKind.Idle,
+            "Efeito instalado · nenhum programa usando o microfone", null, "installed, nobody listening");
+        Expect(MainViewModel.StatusFor(true, ready, busy), StatusKind.Active, "Efeito ativo · microfone em uso", null, "active");
+        Expect(MainViewModel.StatusFor(true, new ApoInstallInfo(false, true, false), busy), StatusKind.Problem,
+            "Efeito não instalado neste microfone", StatusAction.Install, "DLL missing");
+        Expect(MainViewModel.StatusFor(true, new ApoInstallInfo(true, false, false), busy), StatusKind.Problem,
+            "Efeito não instalado neste microfone", StatusAction.Install, "not on this mic");
+        Expect(MainViewModel.StatusFor(true, new ApoInstallInfo(true, true, true), busy), StatusKind.Problem,
+            "Efeitos de áudio desativados neste microfone", StatusAction.Install, "effects disabled");
+        Expect(MainViewModel.StatusFor(true, ready with { EffectsPack = "Voice Clarity" }, busy), StatusKind.Problem,
+            "Efeito parado: o Windows está usando “Voice Clarity”", StatusAction.SoundSettings, "named effects pack");
+        Expect(MainViewModel.StatusFor(true, ready with { EffectsPack = "" }, busy), StatusKind.Problem,
+            "Efeito parado: o Windows está usando outros efeitos", StatusAction.SoundSettings, "unnamed effects pack");
+        Expect(MainViewModel.StatusFor(true, ready, new MicLinkStatus(false, 2, OtherWriter: true)), StatusKind.Problem,
+            "Outro MicPad aberto neste PC está com o microfone", null, "another MicPad holds the ring");
+        Expect(MainViewModel.StatusFor(true, ready with { OldPlacement = true }, busy), StatusKind.Active,
+            "Efeito ativo · microfone em uso · atualize o efeito", StatusAction.Install, "old placement, in use (no program count)");
+        Expect(MainViewModel.StatusFor(true, ready with { OldPlacement = true }, idle), StatusKind.Idle,
+            "Efeito instalado · atualize para funcionar em navegadores", StatusAction.Install, "old placement, idle");
+        Expect(MainViewModel.StatusFor(true, ready with { Outdated = true }, busy), StatusKind.Active,
+            "Efeito ativo · microfone em uso · versão nova disponível", StatusAction.Update, "outdated DLL, in use");
+        Expect(MainViewModel.StatusFor(true, ready with { Outdated = true }, idle), StatusKind.Idle,
+            "Efeito instalado · há uma versão nova do efeito", StatusAction.Update, "outdated DLL, idle");
+    }
+
+    /// <summary>
+    /// --uninstall with the effect DLL still loaded somewhere: it cannot be deleted. It used to
+    /// be scheduled for deletion at the next restart under its own name, the same path the next
+    /// --install writes to, so a reinstall in the same session lost its DLL at the reboot. A
+    /// loaded DLL can be renamed, though: it goes out of the way and the path is free. Here the
+    /// DLL is loaded in this process, from a temp folder; no administrator, log off.
+    /// </summary>
+    private static void DllStillLoaded()
+    {
+        Console.WriteLine("[installer: deleting the effect DLL while it is loaded]");
+        string dir = Path.Combine(Path.GetTempPath(), $"micpad_dll_{Environment.ProcessId}");
+        Directory.CreateDirectory(dir);
+        string dll = Path.Combine(dir, "MicPadApo.dll");
+        File.Copy(Path.Combine(Environment.SystemDirectory, "version.dll"), dll, overwrite: true);
+        var logDisabled = typeof(ApoInstaller).GetField("_logDisabled",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        bool wasDisabled = ApoInstaller.LogDisabled;
+        IntPtr module = System.Runtime.InteropServices.NativeLibrary.Load(dll);
+        try
+        {
+            logDisabled.SetValue(null, true);
+            Check(Throws(() => File.Delete(dll)) != null, "a loaded DLL cannot be deleted (the situation)");
+            ApoInstaller.DeleteDll(dll, attempts: 2, delayMs: 10);
+            Check(!File.Exists(dll), "the registered path is free right away");
+            Check(Directory.EnumerateFiles(dir, "MicPadApo.dll.*.old").Count() == 1,
+                "the loaded DLL was moved aside under another name (deleted at the next restart)");
+        }
+        finally
+        {
+            System.Runtime.InteropServices.NativeLibrary.Free(module);
+            logDisabled.SetValue(null, wasDisabled);
             try { Directory.Delete(dir, true); } catch { }
         }
     }

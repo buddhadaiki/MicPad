@@ -28,7 +28,7 @@ public sealed class SoundClip
     public long Bytes => Samples.LongLength * sizeof(float);
 }
 
-/// <summary>Decodes audio files with Media Foundation and keeps recently used clips in memory.</summary>
+/// <summary>Decodes audio files (Media Foundation; AIFF with NAudio) and keeps recently used clips in memory.</summary>
 public sealed class ClipDecoder
 {
     private const long CacheLimitBytes = 192L * 1024 * 1024;
@@ -36,17 +36,45 @@ public sealed class ClipDecoder
     /// <summary>Unused room at the end of a decoded clip above which the array is trimmed (~1 s).</summary>
     private const int MaxSlackSamples = SharedMemoryLayout.SampleRate * 2;
 
+    private readonly long _cacheLimitBytes;
     private readonly object _sync = new();
+
+    public ClipDecoder() : this(CacheLimitBytes) { }
+
+    internal ClipDecoder(long cacheLimitBytes) => _cacheLimitBytes = cacheLimitBytes;
     private readonly LinkedList<(string Key, SoundClip Clip)> _lru = new();
     private readonly Dictionary<string, LinkedListNode<(string Key, SoundClip Clip)>> _index = new();
     private readonly Dictionary<string, PendingDecode> _pending = new();
     private long _cachedBytes;
 
+    /// <summary>
+    /// What the import accepts: only formats that play. Media Foundation (desktop apps) has no
+    /// source for AIFF, Ogg or Opus (0xC00D36C4, even with the Web Media Extensions installed);
+    /// AIFF goes through NAudio's own reader, and Ogg/Opus stay out until a decoder comes with
+    /// the app.
+    /// </summary>
     public static readonly string[] SupportedExtensions =
-        { ".mp3", ".wav", ".m4a", ".aac", ".wma", ".flac", ".mp4", ".ogg", ".opus", ".aif", ".aiff" };
+        { ".mp3", ".wav", ".m4a", ".aac", ".wma", ".flac", ".mp4", ".aif", ".aiff" };
 
     public static bool IsSupported(string path) =>
         SupportedExtensions.Contains(Path.GetExtension(path).ToLowerInvariant());
+
+    /// <summary>Opens a file for reading: AIFF with NAudio's reader, everything else with Media Foundation.</summary>
+    private static WaveStream OpenReader(string path)
+    {
+        if (Path.GetExtension(path).ToLowerInvariant() is ".aif" or ".aiff")
+        {
+            try
+            {
+                return new AiffFileReader(path);
+            }
+            catch (Exception) when (File.Exists(path))
+            {
+                // AIFF-C with compression and the like: Media Foundation's error is the clearer one.
+            }
+        }
+        return new MediaFoundationReader(path);
+    }
 
     public SoundClip GetOrDecode(string path, CancellationToken cancellationToken = default) =>
         GetOrDecodeAsync(path, cancellationToken).GetAwaiter().GetResult();
@@ -113,10 +141,13 @@ public sealed class ClipDecoder
             if (task.Status != TaskStatus.RanToCompletion || _index.ContainsKey(key)) return;
 
             var clip = task.Result;
+            // Larger than the whole cache (a song, a podcast): it plays, and its memory goes
+            // back when it stops, instead of staying until another sound is decoded.
+            if (clip.Bytes > _cacheLimitBytes) return;
             var node = _lru.AddFirst((key, clip));
             _index[key] = node;
             _cachedBytes += clip.Bytes;
-            while (_cachedBytes > CacheLimitBytes && _lru.Count > 1)
+            while (_cachedBytes > _cacheLimitBytes && _lru.Count > 1)
             {
                 var last = _lru.Last!;
                 _lru.RemoveLast();
@@ -126,11 +157,30 @@ public sealed class ClipDecoder
         }
     }
 
+    /// <summary>
+    /// Whether the file opens as audio; <paramref name="error"/> says why not. The import asks
+    /// this before copying, so a file that cannot play never becomes a button.
+    /// </summary>
+    public static bool CanOpen(string path, out string? error)
+    {
+        try
+        {
+            using var reader = OpenReader(path);
+            error = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+    }
+
     public static TimeSpan? ProbeDuration(string path)
     {
         try
         {
-            using var reader = new MediaFoundationReader(path);
+            using var reader = OpenReader(path);
             return reader.TotalTime;
         }
         catch
@@ -142,7 +192,7 @@ public sealed class ClipDecoder
     public static SoundClip Decode(string path, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        using var reader = new MediaFoundationReader(path);
+        using var reader = OpenReader(path);
         ISampleProvider source = reader.ToSampleProvider();
         source = source.WaveFormat.Channels switch
         {
@@ -153,23 +203,72 @@ public sealed class ClipDecoder
         if (source.WaveFormat.SampleRate != SharedMemoryLayout.SampleRate)
             source = new WdlResamplingSampleProvider(source, SharedMemoryLayout.SampleRate);
 
-        var chunk = new float[SharedMemoryLayout.SampleRate * 2];
-        var samples = new float[Math.Max(chunk.Length, EstimateSamples(reader))];
+        var (samples, count) = ReadAll(source, EstimateSamples(reader), cancellationToken);
+        return new SoundClip(samples, count / 2);
+    }
+
+    /// <summary>
+    /// Reads the whole source into one array sized from <paramref name="estimate"/>; returns the
+    /// array and how many samples (a whole number of stereo frames) it holds.
+    /// </summary>
+    internal static (float[] Samples, int Count) ReadAll(ISampleProvider source, int estimate, CancellationToken cancellationToken)
+    {
+        // The estimate comes from the reported duration, which can be short. What does not fit
+        // goes into 1 s blocks, joined once at the end into an array of the exact size: at
+        // most about 2x the clip at the peak. (Doubling the array and trimming it afterwards
+        // reached ~3.7x with a duration reported 10% short.)
+        int blockSize = SharedMemoryLayout.SampleRate * 2;
+        var samples = new float[Math.Max(blockSize, estimate)];
         int count = 0;
-        int read;
-        while ((read = source.Read(chunk, 0, chunk.Length)) > 0)
+        List<float[]>? overflow = null;
+        float[]? block = null;
+        int inBlock = 0;
+        while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (count + read > samples.Length)
-                Array.Resize(ref samples, Math.Max(samples.Length * 2, count + read));
-            Array.Copy(chunk, 0, samples, count, read);
-            count += read;
+            int read;
+            if (overflow == null)
+            {
+                read = source.Read(samples, count, Math.Min(blockSize, samples.Length - count));
+                if (read <= 0) break;
+                count += read;
+                if (count == samples.Length) overflow = new List<float[]>();
+                continue;
+            }
+            if (block == null || inBlock == block.Length)
+            {
+                block = new float[blockSize];
+                overflow.Add(block);
+                inBlock = 0;
+            }
+            read = source.Read(block, inBlock, block.Length - inBlock);
+            if (read <= 0) break;
+            inBlock += read;
+        }
+
+        if (overflow is { Count: > 0 })
+        {
+            long total = (long)count + (long)(overflow.Count - 1) * blockSize + inBlock;
+            if (total > Array.MaxLength) throw new InvalidOperationException("Áudio longo demais para tocar.");
+            var all = new float[total];
+            Array.Copy(samples, all, count);
+            samples = Array.Empty<float>(); // the estimate-sized array can go before the blocks are copied
+            int at = count;
+            for (int i = 0; i < overflow.Count; i++)
+            {
+                int n = i == overflow.Count - 1 ? inBlock : blockSize;
+                Array.Copy(overflow[i], 0, all, at, n);
+                at += n;
+                overflow[i] = null!;
+            }
+            samples = all;
+            count = at;
         }
         count -= count % 2;
-        // Trimming copies the whole clip (twice the memory for a moment), so a little
-        // unused room is kept; only a large over-allocation is worth giving back.
+        // Trimming copies the whole clip (twice the memory for a moment), so a little unused
+        // room is kept; only a large over-allocation (a duration reported long) is given back.
         if (samples.Length - count > MaxSlackSamples) Array.Resize(ref samples, count);
-        return new SoundClip(samples, count / 2);
+        return (samples, count);
     }
 
     private static int EstimateSamples(WaveStream reader)

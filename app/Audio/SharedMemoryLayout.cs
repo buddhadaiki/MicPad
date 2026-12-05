@@ -45,4 +45,10 @@ internal static class SharedMemoryLayout
 
     /// <summary>A slot counts as a live listener if it was processed this recently.</summary>
     public const long SlotAliveMs = 1500;
+
+    /// <summary>
+    /// A writer whose heartbeat is older than this is gone: MICPAD_APP_TIMEOUT_MS in
+    /// apo/micpad_shared.h, after which the APO stops mixing, too.
+    /// </summary>
+    public const long WriterAliveMs = 500;
 }
