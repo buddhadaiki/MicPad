@@ -211,7 +211,7 @@
                             Margin="8,8,8,0" Click="NewFolder_Click">
                         <TextBlock Text="+ Nova pasta" Foreground="{StaticResource FgMuted}" HorizontalAlignment="Left" />
                     </Button>
-                    <ListBox x:Name="FolderList" ItemsSource="{Binding Folders}" SelectedItem="{Binding SelectedFolder}"
+                    <ListBox ItemsSource="{Binding Folders}" SelectedItem="{Binding SelectedFolder}"
                              Background="Transparent" BorderThickness="0" ItemContainerStyle="{StaticResource FolderItem}"
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <ListBox.ItemTemplate>
@@ -234,7 +234,7 @@
             </Border>
 
             <!-- Sounds -->
-            <Grid Grid.Column="1" x:Name="SoundArea" AllowDrop="True" Background="Transparent"
+            <Grid Grid.Column="1" AllowDrop="True" Background="Transparent"
                   Drop="SoundArea_Drop" DragOver="SoundArea_DragOver">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
@@ -267,7 +267,7 @@
                 </ScrollViewer>
 
                 <!-- Empty state / drop target -->
-                <Border x:Name="EmptyState" Grid.Row="1" Margin="28,0,28,28" CornerRadius="10" BorderBrush="#323844"
+                <Border Grid.Row="1" Margin="28,0,28,28" CornerRadius="10" BorderBrush="#323844"
                         BorderThickness="1.5" IsHitTestVisible="False">
                     <Border.Style>
                         <Style TargetType="Border">

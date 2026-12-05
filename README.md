@@ -17,7 +17,7 @@ para configurar.
 - Toca no microfone de verdade: sem VB-Cable, sem microfone virtual
 - Volume separado para quem te ouve (**No mic**) e para você (**No fone**)
 - **Ouvir meu mic**: retorno da sua voz no fone
-- Pastas, arrastar e soltar arquivos ou pastas inteiras (mp3, wav, m4a, aac, flac, wma, aiff; ogg e opus ainda não)
+- Pastas, arrastar e soltar arquivos ou pastas inteiras (mp3, wav, m4a, aac, flac, wma, mp4, aiff; ogg e opus ainda não)
 - Guarda uma cópia de cada som, então você pode apagar ou mover os originais
 - Mostra se o efeito está ativo e se algum programa está usando o microfone
 

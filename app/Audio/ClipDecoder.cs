@@ -76,9 +76,6 @@ public sealed class ClipDecoder
         return new MediaFoundationReader(path);
     }
 
-    public SoundClip GetOrDecode(string path, CancellationToken cancellationToken = default) =>
-        GetOrDecodeAsync(path, cancellationToken).GetAwaiter().GetResult();
-
     /// <summary>
     /// Returns the cached clip, or decodes it on the thread pool. Requests for a file that
     /// is already being decoded share that decode. Cancelling stops waiting; the decode

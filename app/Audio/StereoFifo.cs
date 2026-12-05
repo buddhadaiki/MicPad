@@ -68,26 +68,9 @@ internal sealed class StereoFifo
         }
     }
 
-    /// <summary>Adds up to <paramref name="frames"/> frames times <paramref name="gain"/> into the destination.</summary>
-    public int MixInto(float[] dest, int offset, int frames, float gain)
-    {
-        lock (_sync)
-        {
-            int n = Math.Min(frames, _countFrames);
-            for (int i = 0; i < n; i++)
-            {
-                int r = (_readFrame + i) % _capacityFrames;
-                dest[offset + 2 * i] += _data[2 * r] * gain;
-                dest[offset + 2 * i + 1] += _data[2 * r + 1] * gain;
-            }
-            _readFrame = (_readFrame + n) % _capacityFrames;
-            _countFrames -= n;
-            return n;
-        }
-    }
-
     /// <summary>
-    /// Like <see cref="MixInto"/>, but reads with a fractional cursor that advances
+    /// Adds up to <paramref name="frames"/> frames times <paramref name="gain"/> into the
+    /// destination, reading with a fractional cursor that advances
     /// <paramref name="step"/> frames per output frame (linear interpolation), so the reader
     /// can run slightly faster or slower than the writer. Stops early when fewer than two
     /// frames are buffered and returns the number of frames produced.
