@@ -4,20 +4,22 @@
         xmlns:local="clr-namespace:MicPad"
         xmlns:vm="clr-namespace:MicPad.ViewModels"
         Title="MicPad" Icon="MicPad.ico" Width="1140" Height="700" MinWidth="1000" MinHeight="520"
-        Background="{StaticResource Bg}" FontFamily="Segoe UI" FontSize="13"
+        Background="{StaticResource Bg}" FontFamily="{StaticResource UiFont}" FontSize="14"
         TextOptions.TextFormattingMode="Display" UseLayoutRounding="True"
         WindowStartupLocation="CenterScreen">
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVis" />
         <local:NotEmptyToVisibilityConverter x:Key="NotEmptyToVis" />
         <local:StatusBrushConverter x:Key="StatusBrush" />
+        <local:RoundedClipConverter x:Key="TileClip" Radius="7" />
 
         <!-- Folder list items -->
         <Style x:Key="FolderItem" TargetType="ListBoxItem">
-            <Setter Property="Foreground" Value="{StaticResource FgMuted}" />
+            <Setter Property="Foreground" Value="{StaticResource Fg}" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="AllowDrop" Value="True" />
             <Setter Property="FocusVisualStyle" Value="{StaticResource FolderFocusRing}" />
+            <Setter Property="AutomationProperties.Name" Value="{Binding Name}" />
             <EventSetter Event="Drop" Handler="Folder_Drop" />
             <EventSetter Event="DragOver" Handler="Folder_DragOver" />
             <EventSetter Event="PreviewMouseLeftButtonDown" Handler="Folder_MouseDown" />
@@ -26,17 +28,20 @@
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ListBoxItem">
-                        <Border x:Name="b" Padding="12,8" Margin="8,1" CornerRadius="6" Background="Transparent">
-                            <ContentPresenter />
-                        </Border>
+                        <Grid Margin="0,0,0,2">
+                            <Border x:Name="b" Height="36" Padding="14,0,12,0" CornerRadius="4" Background="Transparent">
+                                <ContentPresenter VerticalAlignment="Center" />
+                            </Border>
+                            <Border x:Name="pip" Width="3" Height="16" CornerRadius="2" Background="{StaticResource Accent}"
+                                    HorizontalAlignment="Left" Visibility="Collapsed" />
+                        </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="b" Property="Background" Value="#1D2127" />
-                                <Setter Property="Foreground" Value="{StaticResource Fg}" />
+                                <Setter TargetName="b" Property="Background" Value="{StaticResource SubtleHover}" />
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
-                                <Setter TargetName="b" Property="Background" Value="{StaticResource AccentSoft}" />
-                                <Setter Property="Foreground" Value="{StaticResource Fg}" />
+                                <Setter TargetName="b" Property="Background" Value="{StaticResource Card}" />
+                                <Setter TargetName="pip" Property="Visibility" Value="Visible" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -44,16 +49,29 @@
             </Setter>
         </Style>
 
+        <!-- The three bars shown beside "tocando" and on the folder that is playing. -->
+        <DataTemplate x:Key="LevelBars">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Height="10">
+                <Rectangle Width="2" Height="6" RadiusX="1" RadiusY="1" Fill="{Binding (TextElement.Foreground), RelativeSource={RelativeSource AncestorType=ContentPresenter}}" VerticalAlignment="Bottom" />
+                <Rectangle Width="2" Height="10" RadiusX="1" RadiusY="1" Margin="2,0" Fill="{Binding (TextElement.Foreground), RelativeSource={RelativeSource AncestorType=ContentPresenter}}" VerticalAlignment="Bottom" />
+                <Rectangle Width="2" Height="4" RadiusX="1" RadiusY="1" Fill="{Binding (TextElement.Foreground), RelativeSource={RelativeSource AncestorType=ContentPresenter}}" VerticalAlignment="Bottom" />
+            </StackPanel>
+        </DataTemplate>
+
         <!-- Sound tile -->
         <Style x:Key="TileButton" TargetType="Button">
-            <Setter Property="Width" Value="184" />
-            <Setter Property="Height" Value="84" />
-            <Setter Property="Margin" Value="0,0,12,12" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="AllowDrop" Value="True" />
             <Setter Property="FocusVisualStyle" Value="{StaticResource TileFocusRing}" />
             <Setter Property="ToolTip" Value="{Binding Path=Path}" />
             <Setter Property="AutomationProperties.Name" Value="{Binding Name}" />
+            <Setter Property="AutomationProperties.HelpText" Value="{Binding Detail}" />
+            <Setter Property="RenderTransformOrigin" Value="0.5,0.5" />
+            <Setter Property="RenderTransform">
+                <Setter.Value>
+                    <ScaleTransform />
+                </Setter.Value>
+            </Setter>
             <EventSetter Event="Click" Handler="Tile_Click" />
             <EventSetter Event="PreviewMouseLeftButtonDown" Handler="Tile_MouseDown" />
             <EventSetter Event="MouseMove" Handler="Tile_MouseMove" />
@@ -64,250 +82,473 @@
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="b" CornerRadius="8" Background="{StaticResource TileBg}" BorderBrush="{StaticResource TileLine}"
-                                BorderThickness="1" ClipToBounds="True">
-                            <Grid>
-                                <Border x:Name="progress" Background="{StaticResource AccentSoft}" HorizontalAlignment="Stretch" CornerRadius="7">
+                        <Border x:Name="b" CornerRadius="8" Background="{StaticResource Card}" BorderBrush="{StaticResource CardLine}" BorderThickness="1">
+                            <Grid x:Name="clip">
+                                <Grid.Clip>
+                                    <MultiBinding Converter="{StaticResource TileClip}">
+                                        <Binding Path="ActualWidth" RelativeSource="{RelativeSource Self}" />
+                                        <Binding Path="ActualHeight" RelativeSource="{RelativeSource Self}" />
+                                    </MultiBinding>
+                                </Grid.Clip>
+                                <!-- Progress: a fill and a 3 px bar that grow with the sound. -->
+                                <Border x:Name="progress" Background="{StaticResource AccentFill}" Visibility="Collapsed">
                                     <Border.RenderTransform>
                                         <ScaleTransform ScaleX="{Binding Progress}" ScaleY="1" />
                                     </Border.RenderTransform>
                                 </Border>
-                                <Grid Margin="12,10">
+                                <Border x:Name="bar" Height="3" VerticalAlignment="Bottom" Background="{StaticResource Accent}" Visibility="Collapsed">
+                                    <Border.RenderTransform>
+                                        <ScaleTransform ScaleX="{Binding Progress}" ScaleY="1" />
+                                    </Border.RenderTransform>
+                                </Border>
+
+                                <Grid Margin="16,12,14,12">
                                     <Grid.RowDefinitions>
                                         <RowDefinition Height="*" />
                                         <RowDefinition Height="Auto" />
                                     </Grid.RowDefinitions>
-                                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="13.5" TextWrapping="Wrap"
-                                               TextTrimming="CharacterEllipsis" MaxHeight="38" />
-                                    <TextBlock x:Name="detail" Grid.Row="1" Text="{Binding Detail}" FontSize="11.5"
-                                               Foreground="{StaticResource FgMuted}" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock x:Name="name" Text="{Binding Name}" FontWeight="SemiBold" FontSize="15" LineHeight="20"
+                                               LineStackingStrategy="BlockLineHeight" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
+                                               MaxHeight="40" VerticalAlignment="Top" />
+                                    <StackPanel Grid.Row="1" Orientation="Horizontal">
+                                        <ContentPresenter x:Name="bars" ContentTemplate="{StaticResource LevelBars}" Margin="0,0,6,0"
+                                                          TextElement.Foreground="{StaticResource AccentText}" Visibility="Collapsed" />
+                                        <TextBlock x:Name="missing" Style="{StaticResource Glyph}" Text="&#xE7BA;" FontSize="12" Margin="0,0,6,0"
+                                                   Visibility="Collapsed" />
+                                        <TextBlock x:Name="detail" Text="{Binding Detail}" FontFamily="{StaticResource SmallFont}" FontSize="12"
+                                                   Foreground="{StaticResource FgFaint}" TextTrimming="CharacterEllipsis"
+                                                   Typography.NumeralAlignment="Tabular" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Grid>
+
+                                <!-- Stop affordance while playing. -->
+                                <Grid x:Name="stop" Width="28" Height="28" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,11,11,0"
+                                      Visibility="Collapsed">
+                                    <Ellipse Fill="{StaticResource Accent}" />
+                                    <Rectangle Width="10" Height="10" RadiusX="2" RadiusY="2" Fill="{StaticResource OnAccent}" />
                                 </Grid>
                             </Grid>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="b" Property="Background" Value="{StaticResource TileHover}" />
-                                <Setter TargetName="b" Property="BorderBrush" Value="#3A404B" />
+                                <Setter TargetName="b" Property="Background" Value="{StaticResource CardHover}" />
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="b" Property="Background" Value="#2B313A" />
+                                <Setter TargetName="b" Property="Background" Value="{StaticResource CardPressed}" />
+                                <Trigger.EnterActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetProperty="RenderTransform.ScaleX" To="0.98" Duration="0:0:0.1" />
+                                            <DoubleAnimation Storyboard.TargetProperty="RenderTransform.ScaleY" To="0.98" Duration="0:0:0.1" />
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.EnterActions>
+                                <Trigger.ExitActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetProperty="RenderTransform.ScaleX" To="1" Duration="0:0:0.15" />
+                                            <DoubleAnimation Storyboard.TargetProperty="RenderTransform.ScaleY" To="1" Duration="0:0:0.15" />
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.ExitActions>
                             </Trigger>
                             <DataTrigger Binding="{Binding IsPlaying}" Value="True">
+                                <Setter TargetName="b" Property="Background" Value="{StaticResource AccentTint}" />
                                 <Setter TargetName="b" Property="BorderBrush" Value="{StaticResource Accent}" />
-                                <Setter TargetName="detail" Property="Foreground" Value="#9DBCFF" />
+                                <Setter TargetName="progress" Property="Visibility" Value="Visible" />
+                                <Setter TargetName="bar" Property="Visibility" Value="Visible" />
+                                <Setter TargetName="bars" Property="Visibility" Value="Visible" />
+                                <Setter TargetName="detail" Property="Foreground" Value="{StaticResource AccentText}" />
+                                <Setter TargetName="stop" Property="Visibility" Value="Visible" />
+                                <Setter TargetName="name" Property="Margin" Value="0,0,36,0" />
                             </DataTrigger>
                             <DataTrigger Binding="{Binding Exists}" Value="False">
-                                <Setter TargetName="b" Property="Opacity" Value="0.45" />
-                                <Setter TargetName="b" Property="BorderBrush" Value="{StaticResource Line}" />
+                                <Setter TargetName="b" Property="Background" Value="{StaticResource Layer}" />
+                                <Setter TargetName="name" Property="Foreground" Value="{StaticResource FgFaint}" />
+                                <Setter TargetName="missing" Property="Visibility" Value="Visible" />
+                                <Setter TargetName="detail" Property="Foreground" Value="{StaticResource FgMuted}" />
                             </DataTrigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
         </Style>
+
+        <!-- "Parar tudo": neutral while nothing plays, the accent while something does. -->
+        <Style x:Key="StopAllButton" TargetType="Button" BasedOn="{StaticResource BaseButton}">
+            <Setter Property="Height" Value="40" />
+            <Setter Property="Padding" Value="14,0,10,0" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="b" Background="{StaticResource Card}" BorderBrush="{StaticResource CardLine}" BorderThickness="1"
+                                CornerRadius="4" Padding="{TemplateBinding Padding}">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Rectangle x:Name="square" Width="12" Height="12" RadiusX="2" RadiusY="2" Fill="{StaticResource FgMuted}" VerticalAlignment="Center" />
+                                <TextBlock x:Name="label" Text="Parar tudo" Margin="10,0,10,0" VerticalAlignment="Center" Foreground="{StaticResource FgMuted}" />
+                                <Border x:Name="kbd" Style="{StaticResource Kbd}">
+                                    <TextBlock x:Name="kbdText" Text="Esc" FontFamily="{StaticResource SmallFont}" FontSize="11" FontWeight="SemiBold"
+                                               Foreground="{StaticResource FgFaint}" />
+                                </Border>
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="b" Property="Background" Value="{StaticResource CardHover}" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="b" Property="Background" Value="{StaticResource CardPressed}" />
+                            </Trigger>
+                            <DataTrigger Binding="{Binding IsAnythingPlaying}" Value="True">
+                                <Setter TargetName="b" Property="Background" Value="{StaticResource Accent}" />
+                                <Setter TargetName="b" Property="BorderBrush" Value="{StaticResource Accent}" />
+                                <Setter TargetName="square" Property="Fill" Value="{StaticResource OnAccent}" />
+                                <Setter TargetName="label" Property="Foreground" Value="{StaticResource OnAccent}" />
+                                <Setter TargetName="kbd" Property="BorderBrush" Value="#730B1730" />
+                                <Setter TargetName="kbdText" Property="Foreground" Value="{StaticResource OnAccent}" />
+                            </DataTrigger>
+                            <MultiDataTrigger>
+                                <MultiDataTrigger.Conditions>
+                                    <Condition Binding="{Binding IsAnythingPlaying}" Value="True" />
+                                    <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource Self}}" Value="True" />
+                                </MultiDataTrigger.Conditions>
+                                <Setter TargetName="b" Property="Background" Value="{StaticResource AccentHover}" />
+                            </MultiDataTrigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- The status action ("Instalar no microfone"…): the one accent button, outlined while
+             "Parar tudo" holds the accent so the two never compete. -->
+        <Style x:Key="StatusActionButton" TargetType="Button" BasedOn="{StaticResource AccentButton}">
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsAnythingPlaying}" Value="True">
+                    <Setter Property="Foreground" Value="{StaticResource Accent}" />
+                    <Setter Property="Template">
+                        <Setter.Value>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="b" Background="Transparent" BorderBrush="{StaticResource Accent}" BorderThickness="1"
+                                        CornerRadius="4" Padding="{TemplateBinding Padding}">
+                                    <TextBlock Text="{TemplateBinding Content}" Foreground="{StaticResource Accent}"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="b" Property="Background" Value="{StaticResource SubtleHover}" />
+                                    </Trigger>
+                                    <Trigger Property="IsPressed" Value="True">
+                                        <Setter TargetName="b" Property="Background" Value="#08FFFFFF" />
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="VolumeLabel" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="Foreground" Value="{StaticResource FgMuted}" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <Style x:Key="VolumeValue" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{StaticResource Fg}" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Typography.NumeralAlignment" Value="Tabular" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
     </Window.Resources>
 
     <Grid>
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
+            <RowDefinition Height="56" />
             <RowDefinition Height="*" />
+            <RowDefinition Height="72" />
         </Grid.RowDefinitions>
 
-        <!-- Top bar -->
-        <Border Background="{StaticResource BarBg}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="20,12">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
+        <!-- Header: effect status (never cut), microphone, more options -->
+        <Grid Margin="20,0,16,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
 
-                <StackPanel VerticalAlignment="Center" MinWidth="300">
-                    <StackPanel Orientation="Horizontal">
-                        <Ellipse Width="9" Height="9" Margin="0,1,8,0" VerticalAlignment="Center"
-                                 Fill="{Binding StatusKind, Converter={StaticResource StatusBrush}}" />
-                        <TextBlock Text="{Binding StatusText}" FontWeight="SemiBold" VerticalAlignment="Center"
-                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding StatusText}" />
-                    </StackPanel>
-                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                        <ComboBox Width="210" Height="28" ItemsSource="{Binding MicDevices}" SelectedItem="{Binding SelectedMic}"
-                                  ToolTip="Microfone onde os sons entram" />
-                        <Button Style="{StaticResource AccentButton}" Margin="10,0,0,0" Padding="12,5" Content="{Binding InstallButtonText}"
-                                Visibility="{Binding NeedsInstall, Converter={StaticResource BoolToVis}}" Click="InstallButton_Click" />
-                    </StackPanel>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Grid Width="16" Height="16" VerticalAlignment="Center">
+                    <Ellipse Fill="{Binding StatusKind, Converter={StaticResource StatusBrush}}" Opacity="0.22">
+                        <Ellipse.Style>
+                            <Style TargetType="Ellipse">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding StatusKind}" Value="Idle">
+                                        <Setter Property="Visibility" Value="Hidden" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Ellipse.Style>
+                    </Ellipse>
+                    <Ellipse Width="10" Height="10" Fill="{Binding StatusKind, Converter={StaticResource StatusBrush}}" />
+                </Grid>
+                <TextBlock Text="{Binding StatusText}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="8,0,0,1"
+                           MaxWidth="440" TextTrimming="CharacterEllipsis" ToolTip="{Binding StatusText}"
+                           AutomationProperties.LiveSetting="Polite" />
+                <Button Style="{StaticResource StatusActionButton}" Margin="14,0,0,0" Content="{Binding InstallButtonText}"
+                        Visibility="{Binding NeedsInstall, Converter={StaticResource BoolToVis}}" Click="InstallButton_Click" />
+            </StackPanel>
+
+            <ComboBox Grid.Column="1" HorizontalAlignment="Right" MaxWidth="384" MinWidth="160" Margin="24,0,12,0"
+                      ItemsSource="{Binding MicDevices}" SelectedItem="{Binding SelectedMic}"
+                      ToolTip="Microfone onde os sons entram" AutomationProperties.Name="Microfone">
+                <ComboBox.ItemTemplate>
+                    <DataTemplate DataType="{x:Type vm:MicDevice}">
+                        <TextBlock TextTrimming="CharacterEllipsis">
+                            <Run Text="{Binding Name, Mode=OneWay}" /><Run Text="{Binding Suffix, Mode=OneWay}" Foreground="{StaticResource FgFaint}" />
+                        </TextBlock>
+                    </DataTemplate>
+                </ComboBox.ItemTemplate>
+            </ComboBox>
+
+            <Button x:Name="MoreButton" Grid.Column="2" VerticalAlignment="Center" Click="More_Click" ToolTip="Mais opções"
+                    AutomationProperties.Name="Mais opções">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Style="{StaticResource Glyph}" Text="&#xE712;" Foreground="{StaticResource Fg}" Margin="0,0,8,0" />
+                    <TextBlock Text="Mais opções" VerticalAlignment="Center" />
                 </StackPanel>
-
-                <StackPanel Grid.Column="1" Width="140" Margin="24,0,0,0" VerticalAlignment="Center">
-                    <DockPanel>
-                        <TextBlock DockPanel.Dock="Right" Text="{Binding MicVolume, StringFormat={}{0:0}%}" Foreground="{StaticResource FgMuted}" FontSize="12" />
-                        <TextBlock Text="No mic" FontSize="12" ToolTip="Volume dos sons que os outros ouvem" />
-                    </DockPanel>
-                    <Slider Margin="0,6,0,0" Value="{Binding MicVolume}" AutomationProperties.Name="Volume no microfone" />
-                </StackPanel>
-
-                <StackPanel Grid.Column="2" Width="140" Margin="24,0,0,0" VerticalAlignment="Center">
-                    <DockPanel>
-                        <TextBlock DockPanel.Dock="Right" Text="{Binding PhoneVolume, StringFormat={}{0:0}%}" Foreground="{StaticResource FgMuted}" FontSize="12" />
-                        <TextBlock Text="No fone" FontSize="12" ToolTip="Volume dos sons que você ouve" />
-                    </DockPanel>
-                    <Slider Margin="0,6,0,0" Value="{Binding PhoneVolume}" AutomationProperties.Name="Volume no fone" />
-                </StackPanel>
-
-                <StackPanel Grid.Column="3" Width="160" Margin="28,0,0,0" VerticalAlignment="Center">
-                    <DockPanel>
-                        <TextBlock DockPanel.Dock="Right" Text="{Binding MonitorVolume, StringFormat={}{0:0}%}" Foreground="{StaticResource FgMuted}" FontSize="12"
-                                   Visibility="{Binding MonitorEnabled, Converter={StaticResource BoolToVis}}" />
-                        <ToggleButton Style="{StaticResource Switch}" IsChecked="{Binding MonitorEnabled}" FontSize="12"
-                                      ToolTip="Ouvir a própria voz no fone">
-                            <TextBlock Text="Ouvir meu mic" FontSize="12" />
-                        </ToggleButton>
-                    </DockPanel>
-                    <Slider Margin="0,6,0,0" Value="{Binding MonitorVolume}" IsEnabled="{Binding MonitorEnabled}"
-                            AutomationProperties.Name="Volume do retorno" />
-                </StackPanel>
-
-                <Button Grid.Column="4" Style="{StaticResource DangerButton}" Margin="28,0,0,0" Padding="16,9" VerticalAlignment="Center"
-                        Content="Parar tudo" Click="StopAll_Click" ToolTip="Parar todos os sons (Esc)" />
-
-                <Button x:Name="MoreButton" Grid.Column="5" Style="{StaticResource GhostButton}" Margin="8,0,-8,0" VerticalAlignment="Center"
-                        Click="More_Click" ToolTip="Mais opções" AutomationProperties.Name="Mais opções">
-                    <TextBlock Text="⋯" FontSize="20" Foreground="{StaticResource FgMuted}" Margin="0,-6,0,0" />
-                    <Button.ContextMenu>
-                        <ContextMenu>
-                            <MenuItem Header="Reinstalar efeito no microfone" Click="Install_Click" />
-                            <MenuItem Header="Remover efeito do microfone" Click="Uninstall_Click" IsEnabled="{Binding CanRemoveEffect}" />
-                            <Separator />
-                            <MenuItem Header="Adicionar sons…" Click="AddSounds_Click" />
-                            <MenuItem Header="Abrir pasta de dados" Click="OpenDataFolder_Click" />
-                            <MenuItem Header="Abrir log de instalação" Click="OpenLog_Click" />
-                        </ContextMenu>
-                    </Button.ContextMenu>
-                </Button>
-            </Grid>
-        </Border>
-
-        <!-- Hint: what to do about the effects pack, the monitor or "Listen to this device" -->
-        <Border Grid.Row="1" Background="#2A2416" BorderBrush="#4A3F1F" BorderThickness="0,0,0,1" Padding="20,7"
-                Visibility="{Binding MonitorHint, Converter={StaticResource NotEmptyToVis}}">
-            <TextBlock Text="{Binding MonitorHint}" Foreground="#E8C66A" FontSize="12" TextWrapping="Wrap" />
-        </Border>
+                <Button.ContextMenu>
+                    <ContextMenu>
+                        <MenuItem Header="Reinstalar efeito no microfone" Click="Install_Click" />
+                        <MenuItem Header="Remover efeito do microfone" Click="Uninstall_Click" IsEnabled="{Binding CanRemoveEffect}" />
+                        <Separator />
+                        <MenuItem Header="Adicionar sons…" Click="AddSounds_Click" />
+                        <MenuItem Header="Abrir pasta de dados" Click="OpenDataFolder_Click" />
+                        <MenuItem Header="Abrir log de instalação" Click="OpenLog_Click" />
+                    </ContextMenu>
+                </Button.ContextMenu>
+            </Button>
+        </Grid>
 
         <!-- Body -->
-        <Grid Grid.Row="2">
+        <Grid Grid.Row="1">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="210" />
+                <ColumnDefinition Width="240" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
             <!-- Folders -->
-            <Border Background="{StaticResource SideBg}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
-                <DockPanel Margin="0,16,0,12">
-                    <TextBlock DockPanel.Dock="Top" Text="Pastas" Foreground="{StaticResource FgFaint}" FontSize="12" Margin="20,0,0,8" />
-                    <Button DockPanel.Dock="Bottom" Style="{StaticResource GhostButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
-                            Margin="8,8,8,0" Click="NewFolder_Click">
-                        <TextBlock Text="+ Nova pasta" Foreground="{StaticResource FgMuted}" HorizontalAlignment="Left" />
-                    </Button>
-                    <ListBox ItemsSource="{Binding Folders}" SelectedItem="{Binding SelectedFolder}"
-                             Background="Transparent" BorderThickness="0" ItemContainerStyle="{StaticResource FolderItem}"
-                             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                        <ListBox.ItemTemplate>
-                            <DataTemplate DataType="{x:Type vm:FolderViewModel}">
-                                <DockPanel>
-                                    <TextBlock DockPanel.Dock="Right" Text="{Binding Sounds.Count}" Foreground="{StaticResource FgFaint}" FontSize="12" Margin="8,0,0,0" />
-                                    <TextBlock Text="{Binding Name}" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ListBoxItem}}"
-                                               TextTrimming="CharacterEllipsis" />
-                                </DockPanel>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                        <ListBox.ContextMenu>
-                            <ContextMenu>
-                                <MenuItem Header="Renomear pasta" Click="RenameFolder_Click" />
-                                <MenuItem Header="Apagar pasta" Click="DeleteFolder_Click" />
-                            </ContextMenu>
-                        </ListBox.ContextMenu>
-                    </ListBox>
-                </DockPanel>
+            <DockPanel Margin="8,8,8,8">
+                <TextBlock DockPanel.Dock="Top" Text="Pastas" FontFamily="{StaticResource SmallFont}" FontSize="12" FontWeight="SemiBold"
+                           Foreground="{StaticResource FgFaint}" Margin="12,6,12,8" />
+                <Button DockPanel.Dock="Bottom" Style="{StaticResource GhostButton}" Height="36" Padding="14,0,12,0"
+                        AutomationProperties.Name="Nova pasta"
+                        HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Margin="0,8,0,0" Click="NewFolder_Click">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Style="{StaticResource Glyph}" Text="&#xE710;" Margin="0,0,12,0" />
+                        <TextBlock Text="Nova pasta" Foreground="{StaticResource FgMuted}" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+                <ListBox ItemsSource="{Binding Folders}" SelectedItem="{Binding SelectedFolder}"
+                         Background="Transparent" BorderThickness="0" Padding="0" ItemContainerStyle="{StaticResource FolderItem}"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Pastas">
+                    <ListBox.Template>
+                        <ControlTemplate TargetType="ListBox">
+                            <!-- Background keeps the empty area under the folders hit-testable (right click). -->
+                            <Border Background="Transparent">
+                                <ScrollViewer Style="{StaticResource OverlayScroll}" Focusable="False" VerticalScrollBarVisibility="Auto"
+                                              HorizontalScrollBarVisibility="Disabled">
+                                    <ItemsPresenter />
+                                </ScrollViewer>
+                            </Border>
+                        </ControlTemplate>
+                    </ListBox.Template>
+                    <ListBox.ItemTemplate>
+                        <DataTemplate DataType="{x:Type vm:FolderViewModel}">
+                            <DockPanel>
+                                <TextBlock DockPanel.Dock="Left" Style="{StaticResource Glyph}" Text="&#xE8B7;" Margin="0,0,12,0" />
+                                <TextBlock DockPanel.Dock="Right" Text="{Binding Sounds.Count}" Foreground="{StaticResource FgFaint}"
+                                           FontFamily="{StaticResource SmallFont}" FontSize="12" Typography.NumeralAlignment="Tabular"
+                                           VerticalAlignment="Center" Margin="8,0,0,0" />
+                                <ContentPresenter DockPanel.Dock="Right" ContentTemplate="{StaticResource LevelBars}" Margin="8,0,0,1"
+                                                  TextElement.Foreground="{StaticResource Accent}" ToolTip="Tocando um som desta pasta"
+                                                  Visibility="{Binding HasPlaying, Converter={StaticResource BoolToVis}}" />
+                                <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                            </DockPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                    <ListBox.ContextMenu>
+                        <ContextMenu>
+                            <MenuItem Header="Renomear pasta" Click="RenameFolder_Click" />
+                            <MenuItem Header="Apagar pasta" Click="DeleteFolder_Click" />
+                        </ContextMenu>
+                    </ListBox.ContextMenu>
+                </ListBox>
+            </DockPanel>
+
+            <!-- Content layer -->
+            <Border Grid.Column="1" Background="{StaticResource Layer}" BorderBrush="{StaticResource LayerLine}"
+                    BorderThickness="1,1,0,1" CornerRadius="8,0,0,8">
+                <Grid AllowDrop="True" Background="Transparent" Drop="SoundArea_Drop" DragOver="SoundArea_DragOver">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <!-- Hint: what to do about the effects pack, the monitor or "Listen to this device" -->
+                    <Border Margin="24,18,24,0" Background="{StaticResource WarnBg}" BorderBrush="{StaticResource WarnLine}" BorderThickness="1"
+                            CornerRadius="4" Padding="14,11"
+                            Visibility="{Binding MonitorHint, Converter={StaticResource NotEmptyToVis}}">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Left" Style="{StaticResource Glyph}" Text="&#xE7BA;" Foreground="{StaticResource WarnIcon}"
+                                       VerticalAlignment="Top" Margin="0,2,12,0" />
+                            <TextBlock Text="{Binding MonitorHint}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                        </DockPanel>
+                    </Border>
+
+                    <DockPanel Grid.Row="1" Margin="24,18,24,16" Height="40">
+                        <Button DockPanel.Dock="Right" Click="AddSounds_Click" VerticalAlignment="Center"
+                                AutomationProperties.Name="Adicionar sons…"
+                                IsEnabled="{Binding SelectedFolder, Converter={StaticResource NotEmptyToVis}, ConverterParameter=bool}">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Style="{StaticResource Glyph}" Text="&#xE710;" Foreground="{StaticResource Fg}" Margin="0,0,8,0" />
+                                <TextBlock Text="Adicionar sons…" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding SelectedFolder.Name}" FontFamily="{StaticResource DisplayFont}" FontSize="28"
+                                       FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxWidth="400"
+                                       ToolTip="{Binding SelectedFolder.Name}" />
+                            <TextBlock Text="{Binding SelectedFolder.CountText}" Foreground="{StaticResource FgMuted}" Margin="12,0,0,5"
+                                       VerticalAlignment="Bottom" Typography.NumeralAlignment="Tabular" />
+                        </StackPanel>
+                    </DockPanel>
+
+                    <ScrollViewer Grid.Row="2" Style="{StaticResource OverlayScroll}" VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled" Focusable="False">
+                        <ItemsControl ItemsSource="{Binding SelectedFolder.Sounds}" Margin="24,0,24,24" Focusable="False"
+                                      AutomationProperties.Name="Sons">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <local:TileGrid MinItemWidth="200" ItemHeight="104" Gap="8" />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate DataType="{x:Type vm:SoundViewModel}">
+                                    <Button Style="{StaticResource TileButton}" />
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </ScrollViewer>
+
+                    <!-- Empty state / drop target -->
+                    <Grid Grid.Row="2" Margin="24,0,24,24" IsHitTestVisible="False">
+                        <Grid.Style>
+                            <Style TargetType="Grid">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding SelectedFolder.Sounds.Count}" Value="0">
+                                        <Setter Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Grid.Style>
+                        <Rectangle RadiusX="8" RadiusY="8" Stroke="#5A5A5A" StrokeThickness="1" StrokeDashArray="4 3" SnapsToDevicePixels="True" />
+                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                            <TextBlock Style="{StaticResource Glyph}" Text="&#xE8B7;" FontSize="32" Foreground="{StaticResource FgFaint}"
+                                       HorizontalAlignment="Center" />
+                            <TextBlock Text="Arraste arquivos de áudio para cá" FontSize="16" FontWeight="SemiBold" HorizontalAlignment="Center"
+                                       Margin="0,14,0,0" />
+                            <TextBlock Text="mp3, wav, m4a, flac, wma… ou uma pasta inteira" FontSize="13" Foreground="{StaticResource FgFaint}"
+                                       HorizontalAlignment="Center" Margin="0,6,0,0" />
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Toast -->
+                    <Border Grid.Row="2" VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="24,0,24,20" MaxWidth="640"
+                            Background="{StaticResource Card}" BorderBrush="{StaticResource FlyoutLine}" BorderThickness="1" CornerRadius="8"
+                            Padding="16,6,6,6" Visibility="{Binding Toast, Converter={StaticResource NotEmptyToVis}}">
+                        <Border.Effect>
+                            <DropShadowEffect BlurRadius="16" ShadowDepth="8" Direction="270" Opacity="0.36" />
+                        </Border.Effect>
+                        <DockPanel>
+                            <Button DockPanel.Dock="Right" Margin="16,0,0,0" Content="Fechar" Click="DismissToast_Click" VerticalAlignment="Center" />
+                            <TextBlock Text="{Binding Toast}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,6"
+                                       AutomationProperties.LiveSetting="Polite" />
+                        </DockPanel>
+                    </Border>
+                </Grid>
             </Border>
-
-            <!-- Sounds -->
-            <Grid Grid.Column="1" AllowDrop="True" Background="Transparent"
-                  Drop="SoundArea_Drop" DragOver="SoundArea_DragOver">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="*" />
-                </Grid.RowDefinitions>
-
-                <DockPanel Margin="28,20,28,16">
-                    <Button DockPanel.Dock="Right" Content="Adicionar sons…" Click="AddSounds_Click" Padding="12,6"
-                            IsEnabled="{Binding SelectedFolder, Converter={StaticResource NotEmptyToVis}, ConverterParameter=bool}" />
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding SelectedFolder.Name}" FontSize="20" FontWeight="SemiBold" />
-                        <TextBlock Text="{Binding SelectedFolder.CountText}" Foreground="{StaticResource FgFaint}" Margin="12,0,0,2"
-                                   VerticalAlignment="Bottom" />
-                    </StackPanel>
-                </DockPanel>
-
-                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="28,0,16,16">
-                    <ItemsControl ItemsSource="{Binding SelectedFolder.Sounds}">
-                        <ItemsControl.ItemsPanel>
-                            <ItemsPanelTemplate>
-                                <WrapPanel />
-                            </ItemsPanelTemplate>
-                        </ItemsControl.ItemsPanel>
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate DataType="{x:Type vm:SoundViewModel}">
-                                <Button Style="{StaticResource TileButton}" />
-                            </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                </ScrollViewer>
-
-                <!-- Empty state / drop target -->
-                <Border Grid.Row="1" Margin="28,0,28,28" CornerRadius="10" BorderBrush="#323844"
-                        BorderThickness="1.5" IsHitTestVisible="False">
-                    <Border.Style>
-                        <Style TargetType="Border">
-                            <Setter Property="Visibility" Value="Collapsed" />
-                            <Style.Triggers>
-                                <DataTrigger Binding="{Binding SelectedFolder.Sounds.Count}" Value="0">
-                                    <Setter Property="Visibility" Value="Visible" />
-                                </DataTrigger>
-                            </Style.Triggers>
-                        </Style>
-                    </Border.Style>
-                    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-                        <TextBlock Text="Arraste arquivos de áudio para cá" FontSize="16" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        <TextBlock Text="mp3, wav, m4a, flac, wma… ou uma pasta inteira" Foreground="{StaticResource FgMuted}"
-                                   HorizontalAlignment="Center" Margin="0,6,0,0" />
-                    </StackPanel>
-                </Border>
-            </Grid>
         </Grid>
 
-        <!-- Toast -->
-        <Border Grid.Row="2" VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="210,0,0,24" MaxWidth="640"
-                Background="#262B33" BorderBrush="#363C46" BorderThickness="1" CornerRadius="8" Padding="16,10,8,10"
-                Visibility="{Binding Toast, Converter={StaticResource NotEmptyToVis}}">
-            <Border.Effect>
-                <DropShadowEffect BlurRadius="18" ShadowDepth="4" Opacity="0.4" />
-            </Border.Effect>
-            <DockPanel>
-                <Button DockPanel.Dock="Right" Style="{StaticResource GhostButton}" Padding="8,2" Margin="12,0,0,0" Content="Fechar"
-                        Click="DismissToast_Click" FontSize="12" />
-                <TextBlock Text="{Binding Toast}" TextWrapping="Wrap" VerticalAlignment="Center"
-                           AutomationProperties.LiveSetting="Polite" />
-            </DockPanel>
-        </Border>
+        <!-- Footer: stop everything, then the three volumes -->
+        <Grid Grid.Row="2" Margin="20,0,24,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" MinWidth="160" MaxWidth="260" />
+                <ColumnDefinition Width="28" />
+                <ColumnDefinition Width="*" MinWidth="160" MaxWidth="260" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" MinWidth="190" MaxWidth="280" />
+            </Grid.ColumnDefinitions>
+
+            <Button Style="{StaticResource StopAllButton}" VerticalAlignment="Center" Click="StopAll_Click"
+                    ToolTip="Parar todos os sons (Esc)" AutomationProperties.Name="Parar tudo" />
+
+            <Border Grid.Column="1" Width="1" Height="36" Margin="24,0" Background="{StaticResource Divider}" />
+
+            <StackPanel Grid.Column="2" VerticalAlignment="Center" ToolTip="O que os outros ouvem">
+                <DockPanel Height="18">
+                    <TextBlock DockPanel.Dock="Left" Style="{StaticResource Glyph}" Text="&#xE720;" Margin="0,0,8,0" />
+                    <TextBlock DockPanel.Dock="Right" Style="{StaticResource VolumeValue}" Text="{Binding MicVolume, StringFormat={}{0:0}%}" />
+                    <TextBlock Style="{StaticResource VolumeLabel}" Text="No mic" />
+                </DockPanel>
+                <Slider Margin="0,2,0,0" Value="{Binding MicVolume}" AutomationProperties.Name="Volume no microfone" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="4" VerticalAlignment="Center" ToolTip="O que você ouve">
+                <DockPanel Height="18">
+                    <TextBlock DockPanel.Dock="Left" Style="{StaticResource Glyph}" Text="&#xE7F6;" Margin="0,0,8,0" />
+                    <TextBlock DockPanel.Dock="Right" Style="{StaticResource VolumeValue}" Text="{Binding PhoneVolume, StringFormat={}{0:0}%}" />
+                    <TextBlock Style="{StaticResource VolumeLabel}" Text="No fone" />
+                </DockPanel>
+                <Slider Margin="0,2,0,0" Value="{Binding PhoneVolume}" AutomationProperties.Name="Volume no fone" />
+            </StackPanel>
+
+            <Border Grid.Column="5" Width="1" Height="36" Margin="24,0" Background="{StaticResource Divider}" />
+
+            <StackPanel Grid.Column="6" VerticalAlignment="Center">
+                <DockPanel Height="20" Margin="0,0,0,0">
+                    <TextBlock DockPanel.Dock="Right" Text="{Binding MonitorVolume, StringFormat={}{0:0}%}">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock" BasedOn="{StaticResource VolumeValue}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding MonitorEnabled}" Value="False">
+                                        <Setter Property="Foreground" Value="{StaticResource FgFaint}" />
+                                        <Setter Property="FontWeight" Value="Normal" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                    <ToggleButton Style="{StaticResource Switch}" IsChecked="{Binding MonitorEnabled}" HorizontalAlignment="Left"
+                                  ToolTip="Ouvir a própria voz no fone" AutomationProperties.Name="Ouvir meu mic">
+                        <TextBlock Text="Ouvir meu mic" FontSize="13" />
+                    </ToggleButton>
+                </DockPanel>
+                <Slider Value="{Binding MonitorVolume}" IsEnabled="{Binding MonitorEnabled}" AutomationProperties.Name="Volume do retorno" />
+            </StackPanel>
+        </Grid>
 
         <!-- Busy overlay -->
-        <Border x:Name="BusyOverlay" Grid.RowSpan="3" Background="#CC0E1013" Visibility="{Binding Busy, Converter={StaticResource BoolToVis}}"
+        <Border x:Name="BusyOverlay" Grid.RowSpan="3" Background="#D9141414" Visibility="{Binding Busy, Converter={StaticResource BoolToVis}}"
                 Focusable="True" FocusVisualStyle="{x:Null}" AutomationProperties.Name="{Binding BusyText}">
             <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="420">
-                <TextBlock Text="Só um instante" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                <TextBlock Text="Só um instante" FontFamily="{StaticResource DisplayFont}" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center" />
                 <TextBlock Text="{Binding BusyText}" Foreground="{StaticResource FgMuted}" TextWrapping="Wrap" TextAlignment="Center" Margin="0,8,0,0" />
             </StackPanel>
         </Border>

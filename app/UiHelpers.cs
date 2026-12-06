@@ -48,6 +48,76 @@ public sealed class StatusBrushConverter : IValueConverter
         throw new NotSupportedException();
 }
 
+/// <summary>(ActualWidth, ActualHeight) → a rounded clip, so a tile's progress fill follows its corners.</summary>
+public sealed class RoundedClipConverter : IMultiValueConverter
+{
+    public double Radius { get; set; } = 8;
+
+    public object Convert(object[] values, Type targetType, object? parameter, CultureInfo culture)
+    {
+        if (values.Length < 2 || values[0] is not double w || values[1] is not double h || w <= 0 || h <= 0)
+            return Geometry.Empty;
+        var clip = new RectangleGeometry(new Rect(0, 0, w, h), Radius, Radius);
+        clip.Freeze();
+        return clip;
+    }
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object? parameter, CultureInfo culture) =>
+        throw new NotSupportedException();
+}
+
+/// <summary>
+/// The sound grid: as many equal columns as fit at <see cref="MinItemWidth"/>, stretched to
+/// fill the whole width (a WrapPanel of fixed tiles left an empty strip on the right).
+/// </summary>
+public sealed class TileGrid : Panel
+{
+    public static readonly DependencyProperty MinItemWidthProperty = DependencyProperty.Register(
+        nameof(MinItemWidth), typeof(double), typeof(TileGrid),
+        new FrameworkPropertyMetadata(200.0, FrameworkPropertyMetadataOptions.AffectsMeasure));
+
+    public static readonly DependencyProperty ItemHeightProperty = DependencyProperty.Register(
+        nameof(ItemHeight), typeof(double), typeof(TileGrid),
+        new FrameworkPropertyMetadata(104.0, FrameworkPropertyMetadataOptions.AffectsMeasure));
+
+    public static readonly DependencyProperty GapProperty = DependencyProperty.Register(
+        nameof(Gap), typeof(double), typeof(TileGrid),
+        new FrameworkPropertyMetadata(8.0, FrameworkPropertyMetadataOptions.AffectsMeasure));
+
+    public double MinItemWidth { get => (double)GetValue(MinItemWidthProperty); set => SetValue(MinItemWidthProperty, value); }
+    public double ItemHeight { get => (double)GetValue(ItemHeightProperty); set => SetValue(ItemHeightProperty, value); }
+    public double Gap { get => (double)GetValue(GapProperty); set => SetValue(GapProperty, value); }
+
+    private (int Columns, double ItemWidth) Layout(double width)
+    {
+        if (double.IsInfinity(width) || double.IsNaN(width)) width = MinItemWidth * 4 + Gap * 3;
+        int columns = Math.Max(1, (int)Math.Floor((width + Gap) / (MinItemWidth + Gap)));
+        double itemWidth = Math.Max(0, (width - Gap * (columns - 1)) / columns);
+        return (columns, itemWidth);
+    }
+
+    protected override Size MeasureOverride(Size available)
+    {
+        var (columns, itemWidth) = Layout(available.Width);
+        foreach (UIElement child in InternalChildren) child.Measure(new Size(itemWidth, ItemHeight));
+        int rows = (InternalChildren.Count + columns - 1) / columns;
+        double height = rows == 0 ? 0 : rows * ItemHeight + (rows - 1) * Gap;
+        double width = double.IsInfinity(available.Width) ? columns * itemWidth + (columns - 1) * Gap : available.Width;
+        return new Size(width, height);
+    }
+
+    protected override Size ArrangeOverride(Size final)
+    {
+        var (columns, itemWidth) = Layout(final.Width);
+        for (int i = 0; i < InternalChildren.Count; i++)
+        {
+            int row = i / columns, column = i % columns;
+            InternalChildren[i].Arrange(new Rect(column * (itemWidth + Gap), row * (ItemHeight + Gap), itemWidth, ItemHeight));
+        }
+        return final;
+    }
+}
+
 internal static class DarkTitleBar
 {
     [DllImport("dwmapi.dll")]

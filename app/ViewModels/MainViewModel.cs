@@ -251,6 +251,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public bool CanRemoveEffect { get => _canRemoveEffect; private set => Set(ref _canRemoveEffect, value); }
     public string InstallButtonText { get => _installButtonText; private set => Set(ref _installButtonText, value); }
     public bool Busy { get => _busy; private set => Set(ref _busy, value); }
+
+    private bool _isAnythingPlaying;
+
+    /// <summary>A sound is playing or loading: "Parar tudo" lights up.</summary>
+    public bool IsAnythingPlaying { get => _isAnythingPlaying; private set => Set(ref _isAnythingPlaying, value); }
     public string BusyText { get => _busyText; private set => Set(ref _busyText, value); }
     public string? MonitorHint { get => _monitorHint; private set => Set(ref _monitorHint, value); }
 
@@ -284,6 +289,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         sound.LoadRequest = request;
         sound.IsLoading = true;
         _pendingLoads++;
+        IsAnythingPlaying = true;
         StartProgressTimer();
         try
         {
@@ -329,6 +335,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
         _playing.Clear();
         _playing.UnionWith(_nowPlaying);
+        IsAnythingPlaying = _playing.Count > 0 || _pendingLoads > 0;
+        foreach (var folder in Folders)
+            folder.HasPlaying = _playing.Count > 0 && folder.Sounds.Any(s => _playing.Contains(s));
 
         // Nothing audible and nothing loading: keep going a few more ticks so the engine
         // drops the voices that are still fading out, then stop until the next click.
@@ -631,7 +640,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 bool isVirtual = name.Contains("VB-Audio", StringComparison.OrdinalIgnoreCase) ||
                                  name.Contains("Voicemeeter", StringComparison.OrdinalIgnoreCase) ||
                                  name.Contains("Virtual", StringComparison.OrdinalIgnoreCase);
-                list.Add(new MicDevice(d.ID, d.ID == defaultId ? $"{name} · padrão do Windows" : name, isVirtual));
+                list.Add(new MicDevice(d.ID, name, isVirtual, d.ID == defaultId));
                 d.Dispose();
             }
         }

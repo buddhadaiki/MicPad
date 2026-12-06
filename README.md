@@ -115,20 +115,20 @@ Confira se ele está usando o mesmo microfone que você escolheu no MicPad (pelo
 pelos efeitos do Windows, e esses não recebem os sons.
 
 **O microfone parou de funcionar**
-No MicPad, clique no **⋯** (canto superior direito) e em **Remover efeito do microfone**. O
+No MicPad, clique em **Mais opções** (canto superior direito) e em **Remover efeito do microfone**. O
 microfone volta a ser como era antes do MicPad.
 
 **Ao atualizar o MicPad, o instalador avisou que o efeito não foi atualizado**
 Abra o MicPad e clique em **Atualizar efeito**.
 
 **A desinstalação parou dizendo que não conseguiu tirar o efeito**
-Nada foi removido. Abra o MicPad, clique em **⋯** > **Remover efeito do microfone** e
+Nada foi removido. Abra o MicPad, clique em **Mais opções** > **Remover efeito do microfone** e
 desinstale de novo.
 
 **Tenho outro programa de sons, como o Soundpad**
 Os dois funcionam juntos. O MicPad não mexe nos outros programas.
 
-Se nada disso resolver, o menu **⋯** > **Abrir log de instalação** abre um arquivo com o
+Se nada disso resolver, o menu **Mais opções** > **Abrir log de instalação** abre um arquivo com o
 histórico do que aconteceu, que você pode mandar para quem estiver te ajudando.
 
 ## Como atualizar
@@ -148,7 +148,7 @@ e clique em **Desinstalar**. O microfone volta a ser exatamente como era antes.
 Seus sons não são apagados: eles continuam guardados na pasta `%APPDATA%\MicPad` (para abrir,
 cole esse endereço na barra do Explorador de Arquivos). Se instalar o MicPad de novo, eles voltam.
 
-Se quiser só desligar o MicPad do microfone, sem desinstalar: menu **⋯** > **Remover efeito do
+Se quiser só desligar o MicPad do microfone, sem desinstalar: menu **Mais opções** > **Remover efeito do
 microfone**.
 
 ## Para desenvolvedores

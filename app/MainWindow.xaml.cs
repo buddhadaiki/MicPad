@@ -151,7 +151,17 @@ public partial class MainWindow : Window
         var menu = MoreButton.ContextMenu!;
         menu.DataContext = _vm;
         menu.PlacementTarget = MoreButton;
-        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        // The button sits at the window's right edge: the menu opens under it, right edges
+        // aligned (the template's 8 px shadow margin sits past that edge).
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Custom;
+        // The callback works in device pixels: scale the DIP constants.
+        var dpi = System.Windows.Media.VisualTreeHelper.GetDpi(MoreButton);
+        menu.CustomPopupPlacementCallback = (popup, target, _) => new[]
+        {
+            new System.Windows.Controls.Primitives.CustomPopupPlacement(
+                new Point(target.Width - popup.Width + 8 * dpi.DpiScaleX, target.Height + 4 * dpi.DpiScaleY),
+                System.Windows.Controls.Primitives.PopupPrimaryAxis.Horizontal),
+        };
         menu.IsOpen = true;
     }
 

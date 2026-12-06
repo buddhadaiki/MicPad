@@ -134,9 +134,22 @@ public sealed class FolderViewModel : ObservableObject
     }
 
     public string CountText => Sounds.Count == 1 ? "1 som" : $"{Sounds.Count} sons";
+
+    private bool _hasPlaying;
+
+    /// <summary>A sound of this folder is playing: the sidebar marks it, so a sound playing in
+    /// another folder is still findable.</summary>
+    public bool HasPlaying
+    {
+        get => _hasPlaying;
+        set => Set(ref _hasPlaying, value);
+    }
 }
 
-public sealed record MicDevice(string Id, string Name, bool IsVirtual = false)
+public sealed record MicDevice(string Id, string Name, bool IsVirtual = false, bool IsDefault = false)
 {
-    public override string ToString() => Name;
+    /// <summary>Shown after the name, dimmed: " · padrão do Windows" for the default device.</summary>
+    public string Suffix => IsDefault ? " · padrão do Windows" : "";
+
+    public override string ToString() => Name + Suffix;
 }
