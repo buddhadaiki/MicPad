@@ -50,7 +50,7 @@ Write-Host "Publicando o MicPad $Version (self-contained, win-x64)..."
 dotnet publish $csproj -c Release -r win-x64 --self-contained true "-p:Version=$Version" -o $appDir --nologo -v:q
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish falhou ($LASTEXITCODE)" }
 
-foreach ($f in 'MicPad.exe', 'apo\MicPadApo.dll') {
+foreach ($f in 'MicPad.exe', 'apo\MicPadApo.dll', 'THIRD-PARTY-NOTICES.txt') {
     if (-not (Test-Path -LiteralPath (Join-Path $appDir $f))) { throw "Falta $f em $appDir" }
 }
 if (Test-Path -LiteralPath (Join-Path $appDir 'MicPadApo.dll')) {
