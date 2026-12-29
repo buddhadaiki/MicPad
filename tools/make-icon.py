@@ -1,101 +1,70 @@
 """Gera o ícone do MicPad: app/MicPad.ico (16 a 256 px) e docs/icon.png (256 px).
 
-Uso:  python tools/make-icon.py        (precisa do Pillow: pip install pillow)
+Uso:  python tools/make-icon.py        (precisa do Pillow e do Microsoft Edge, que já vem no Windows)
 
-O desenho: um microfone branco num quadrado azul (o azul de destaque do app, #4C8DFF), com a
-cápsula feita de "pads" (os botões de um soundboard), um deles aceso em verde (a cor de
-"efeito ativo"). Abaixo de 48 px os pads somem e o microfone fica mais grosso, para continuar
-legível na barra de tarefas e no Explorer.
+O desenho: um microfone dando gargalhada. O suporte em U é o sorriso, a cápsula é a cabeça jogada
+para trás e os olhos são dois pads. A fonte são os SVGs de docs/logo:
 
-Cada tamanho é desenhado de novo (com 8x de superamostragem), não reduzido do 256. No .ico, o
-256 vai em PNG e os outros em BMP de 32 bits, que é o formato que todo leitor de ícone aceita.
+  micpad.svg            30 px ou mais: inclinado e com a língua
+  micpad-24/20/16.svg   desenhados na grade de pixels de cada tamanho, em pé e sem a língua
+
+Tem 30 e 36 px porque a barra de tarefas usa esses tamanhos com a tela em 125% e 150%.
+
+O Edge desenha cada tamanho direto do SVG, sem reduzir do 256. No .ico, o 256 vai em PNG e os
+outros em BMP de 32 bits, que é o formato que todo leitor de ícone aceita.
 """
+import base64
 import io
 import os
+import pathlib
 import struct
+import subprocess
+import tempfile
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SIZES = [256, 128, 96, 64, 48, 40, 32, 24, 20, 16]
-SS = 8  # superamostragem
-
-TILE_TOP = (0x5C, 0x9D, 0xFF)
-TILE_BOTTOM = (0x2E, 0x63, 0xD9)
-MIC = (0xFF, 0xFF, 0xFF, 255)
-PAD = (0x3F, 0x78, 0xEC, 255)
-PAD_LIT = (0x3D, 0xD6, 0x8C, 255)
-
-# Geometria num quadro de 256 x 256.
-DETAILED = dict(cap=(88, 36, 168, 156), holder_c=(128, 116), holder_r=64, arm=12, sw=16, stem_end=216,
-                base=(92, 164), pads=True)
-SIMPLE = dict(cap=(82, 26, 174, 146), holder_c=(128, 106), holder_r=72, arm=8, sw=24, stem_end=216,
-              base=(84, 172), pads=False)
+LOGO = os.path.join(ROOT, "docs", "logo")
+SIZES = [256, 128, 96, 64, 48, 40, 36, 32, 30, 24, 20, 16]
+OWN_DRAWING = (24, 20, 16)
 
 
-def render(size):
-    g = DETAILED if size >= 48 else SIMPLE
-    w = size * SS
-    k = w / 256.0
+def find_edge():
+    for var in ("ProgramFiles(x86)", "ProgramFiles"):
+        path = os.path.join(os.environ.get(var, ""), "Microsoft", "Edge", "Application", "msedge.exe")
+        if os.path.exists(path):
+            return path
+    raise SystemExit("Não achei o Microsoft Edge, que desenha os SVGs.")
 
-    def p(v):
-        return v * k
 
-    img = Image.new("RGBA", (w, w), (0, 0, 0, 0))
-
-    # Quadrado com cantos arredondados e degradê vertical.
-    margin = p(8) if size >= 48 else p(4)
-    radius = p(52)
-    grad = Image.new("RGBA", (w, w))
-    gd = ImageDraw.Draw(grad)
-    for y in range(w):
-        t = y / (w - 1)
-        c = tuple(round(a + (b - a) * t) for a, b in zip(TILE_TOP, TILE_BOTTOM))
-        gd.line([(0, y), (w, y)], fill=c + (255,))
-    mask = Image.new("L", (w, w), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([margin, margin, w - margin, w - margin], radius=radius, fill=255)
-    img.paste(grad, (0, 0), mask)
-
-    d = ImageDraw.Draw(img)
-    sw = p(g["sw"])
-
-    def dot(x, y):
-        d.ellipse([x - sw / 2, y - sw / 2, x + sw / 2, y + sw / 2], fill=MIC)
-
-    def line(x0, y0, x1, y1):
-        d.line([(x0, y0), (x1, y1)], fill=MIC, width=round(sw))
-        dot(x0, y0)
-        dot(x1, y1)
-
-    # Cápsula.
-    x0, y0, x1, y1 = (p(v) for v in g["cap"])
-    d.rounded_rectangle([x0, y0, x1, y1], radius=(x1 - x0) / 2, fill=MIC)
-
-    # Pads dentro da cápsula (2 colunas x 3 linhas), um aceso.
-    if g["pads"]:
-        pad, gap = 22, 8
-        left = 128 - (2 * pad + gap) / 2
-        top = 55
-        for row in range(3):
-            for col in range(2):
-                px0 = left + col * (pad + gap)
-                py0 = top + row * (pad + gap)
-                lit = row == 0 and col == 1
-                d.rounded_rectangle([p(px0), p(py0), p(px0 + pad), p(py0 + pad)], radius=p(5),
-                                    fill=PAD_LIT if lit else PAD)
-
-    # Suporte em U, haste e base.
-    cx, cy = g["holder_c"]
-    r = g["holder_r"]
-    d.arc([p(cx - r) - sw / 2, p(cy - r) - sw / 2, p(cx + r) + sw / 2, p(cy + r) + sw / 2],
-          start=0, end=180, fill=MIC, width=round(sw))
-    line(p(cx - r), p(cy), p(cx - r), p(cy - g["arm"]))
-    line(p(cx + r), p(cy), p(cx + r), p(cy - g["arm"]))
-    line(p(cx), p(cy + r), p(cx), p(g["stem_end"]))
-    line(p(g["base"][0]), p(g["stem_end"]), p(g["base"][1]), p(g["stem_end"]))
-
-    # Reduz com alfa pré-multiplicado para não sobrar franja escura nas bordas.
-    return img.convert("RGBa").resize((size, size), Image.LANCZOS).convert("RGBA")
+def render_all():
+    """Desenha todos os tamanhos numa página só, um embaixo do outro, e recorta."""
+    tags, tops, y = [], [], 0
+    for size in SIZES:
+        name = f"micpad-{size}.svg" if size in OWN_DRAWING else "micpad.svg"
+        with open(os.path.join(LOGO, name), "rb") as fh:
+            data = base64.b64encode(fh.read()).decode()
+        tags.append(f'<img src="data:image/svg+xml;base64,{data}" width="{size}" height="{size}" '
+                    f'style="position:absolute;left:0;top:{y}px">')
+        tops.append(y)
+        y += size + 8
+    # ignore_cleanup_errors: o Edge pode soltar os arquivos do perfil um instante depois de sair.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        page = pathlib.Path(tmp, "icones.html")
+        page.write_text("<!doctype html><body>" + "".join(tags), encoding="utf-8")
+        shot = os.path.join(tmp, "icones.png")
+        subprocess.run([find_edge(), "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
+                        "--force-device-scale-factor=1", "--default-background-color=00000000",
+                        f"--user-data-dir={os.path.join(tmp, 'perfil')}", f"--window-size=600,{y + 100}",
+                        f"--screenshot={shot}", page.as_uri()],
+                       check=True, capture_output=True, timeout=60)
+        with Image.open(shot) as im:
+            sheet = im.convert("RGBA")
+    images = [sheet.crop((0, top, size, top + size)) for size, top in zip(SIZES, tops)]
+    for size, im in zip(SIZES, images):
+        if im.getpixel((0, 0))[3] != 0 or im.getbbox() is None:
+            raise SystemExit(f"O desenho de {size} px saiu vazio ou sem fundo transparente.")
+    return images
 
 
 def ico_entry(im):
@@ -125,7 +94,7 @@ def write_ico(path, images):
 
 
 def main():
-    images = [render(s) for s in SIZES]
+    images = render_all()
     ico = os.path.join(ROOT, "app", "MicPad.ico")
     write_ico(ico, images)
     os.makedirs(os.path.join(ROOT, "docs"), exist_ok=True)
