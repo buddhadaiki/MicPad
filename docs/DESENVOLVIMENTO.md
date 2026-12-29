@@ -103,7 +103,7 @@ app/              MicPad (C#, WPF, NAudio)
 tests/            testes do app
 tools/            MicProbe, teste no microfone real, diagnóstico, gerador do ícone
 installer/        instalador (Inno Setup: MicPad.iss e o build.ps1 que gera o Setup)
-docs/             imagens do README e este guia
+docs/             ajuda, este guia, logo (SVG) e imagens do README
 build.ps1         compila e testa tudo (-Installer gera também o instalador)
 install-app.ps1   instala no PC com o instalador gerado (atalho de desenvolvimento)
 ```
