@@ -14,7 +14,7 @@
     <RootNamespace>MicPad</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>MicPad.ico</ApplicationIcon>
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
     <SatelliteResourceLanguages>pt-BR</SatelliteResourceLanguages>
     <PublishReadyToRun>true</PublishReadyToRun>
   </PropertyGroup>
