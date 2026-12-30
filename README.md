@@ -85,5 +85,5 @@ Outros problemas, atualização e desinstalação estão na **[página de ajuda]
 
 <p align="center">
   <sub>Quer compilar ou entender por dentro? Veja o <a href="docs/DESENVOLVIMENTO.md">guia técnico</a>.<br>
-  O MicPad usa o NAudio e o .NET: <a href="THIRD-PARTY-NOTICES.txt">licenças</a>.</sub>
+  Código aberto sob a <a href="LICENSE">licença MIT</a>. Usa o NAudio e o .NET (<a href="THIRD-PARTY-NOTICES.txt">licenças deles</a>).</sub>
 </p>
